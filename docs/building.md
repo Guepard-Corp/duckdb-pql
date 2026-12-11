@@ -20,7 +20,7 @@ LOAD 'build/release/extension/pql/pql.duckdb_extension';
 
 The language itself is tested without DuckDB. Each file under
 [`test/cpp`](../test/cpp) is a standalone program against
-[`pql.hpp`](../src/include/pql/pql.hpp) and the headers it includes:
+[`pql.hpp`](../core/include/pql/pql.hpp) and the headers it includes:
 
 ```bash
 make test_cpp             # parse, model, categorical, links, degenerate, fuzz, optimize
