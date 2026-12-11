@@ -9,7 +9,7 @@ EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 -include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
 #### Standalone tests of the language itself (no DuckDB build needed)
-CPP_TESTS=parse model categorical links degenerate fuzz optimize assign classify
+CPP_TESTS=parse model categorical links degenerate fuzz optimize assign classify serialize
 CPP_TEST_DIR=build/cpp_tests
 CXX ?= c++
 
