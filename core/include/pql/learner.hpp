@@ -174,6 +174,7 @@ inline void ReportTest(const Dataset &ds, const std::vector<size_t> &te, const s
 struct Model {
 	std::string name;
 	Statement spec_stmt; // the training statement, replayed at predict time
+	std::vector<std::pair<std::string, std::string>> table_schemas;
 	FeatureSpec features;
 	Target target;
 	std::unique_ptr<Learner> learner;
