@@ -1,0 +1,24 @@
+1	TRAIN MODEL m PREDICT users.churned FOR users
+1	  train model m predict users.churned for users;
+1	PREDICT EXISTS(orders) FOR customers USING MODEL m
+1	OPTIMIZE trucks MAXIMIZE SUM(prediction) USING MODEL b
+1	EXPLAIN OPTIMIZE trucks MAXIMIZE SUM(prediction) USING MODEL b
+1	EXPLAIN MODEL m
+1	explain   model m;;
+1	BACKTEST MODEL m FROM '2025-01-01'
+1	DROP MODEL IF EXISTS m
+1	SHOW MODELS
+1	/* lead */ TRAIN MODEL m PREDICT users.x FOR users
+1	-- lead\nPREDICT users.x FOR users USING MODEL m
+1	TRAIN MODEL m PREDICT users.x FOR users WHERE name = 'unterminated
+0	SELECT 1
+0	EXPLAIN SELECT 1
+0	EXPLAIN ANALYZE SELECT * FROM t
+0	DROP TABLE model
+0	DROP MODELS
+0	SHOW search_path
+0	BACKTEST
+0	
+0	;
+0	trainee
+0	WITH x AS (SELECT 1) SELECT * FROM x

@@ -182,9 +182,9 @@ asks it per value, so `prediction` is the value of *this task on this resource*.
 ## Performance
 
 The language lives in self-contained headers under
-[`src/include/pql/`](../src/include/pql/), one per part (grammar, data,
+[`core/include/pql/`](../core/include/pql/), one per part (grammar, data,
 features, each learner, training, prediction, the optimiser), pulled in by
-[`pql.hpp`](../src/include/pql/pql.hpp); none of them includes a DuckDB header.
+[`pql.hpp`](../core/include/pql/pql.hpp); none of them includes a DuckDB header.
 A learning algorithm is one header behind the `Learner` interface in
 `learner.hpp`, picked by `ARCH`.
 

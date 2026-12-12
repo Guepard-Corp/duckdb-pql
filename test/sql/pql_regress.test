@@ -205,3 +205,20 @@ TRAIN MODEL qq PREDICT COUNT(notes_ev) FOR notes WHERE note = 'it''s' AT ts HORI
 
 statement ok
 TRAIN OR REPLACE MODEL qq PREDICT COUNT(notes_ev) FOR notes WHERE note = 'it''s' AT ts HORIZON 30 DAYS OPTIONS (EPOCHS = 2, HIDDEN = 16);
+
+# a double quote inside a table or column name is doubled when the table is read
+statement ok
+CREATE TABLE qn AS SELECT id, ts, score AS "sc""ore" FROM users;
+
+statement ok
+CREATE TABLE "qn""ev" AS SELECT id, user_id AS qn_id, ts, v AS "v""al" FROM events;
+
+query I
+SELECT count(*) FROM pql_exec('TRAIN MODEL qn_m PREDICT COUNT("qn""ev") FOR qn AT ts HORIZON 30 DAYS OPTIONS (epochs = 2, hidden = 16)');
+----
+1
+
+query I
+SELECT count(*) FROM pql_exec('PREDICT COUNT("qn""ev") FOR qn WHERE id < 6 USING MODEL qn_m');
+----
+6
