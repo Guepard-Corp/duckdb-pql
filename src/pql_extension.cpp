@@ -733,7 +733,8 @@ static const TableSchema *FindSchema(const std::vector<TableSchema> &schema, con
 	return nullptr;
 }
 
-static pql::Database LoadDatabase(ClientContext &context, const pql::Statement &stmt) {
+static pql::Database LoadDatabase(ClientContext &context, const pql::Statement &stmt,
+                                  const pql::Model *model = nullptr) {
 	Connection con(DatabaseInstance::GetDatabase(context));
 	// Training is a function of row order (split, shuffle, minibatches), and a
 	// parallel scan hands rows back in whichever order its pipelines finish
@@ -829,6 +830,18 @@ static pql::Database LoadDatabase(ClientContext &context, const pql::Statement &
 			}
 		}
 	}
+	// HOPS = 2: a child row's other parents are read too (a visit's ad, a
+	// result's race), so their columns can be averaged over the entity's history.
+	const int hops = (int)(model ? model->spec_stmt.options.Num("HOPS", 1) : stmt.options.Num("HOPS", 1));
+	if (hops >= 2) {
+		std::set<std::string> far;
+		for (const auto &fk : all_fks) {
+			if (want.count(pql::ToUpper(fk.child_table)) && !same(fk.child_table, stmt.entity_table)) {
+				far.insert(pql::ToUpper(fk.parent_table));
+			}
+		}
+		want.insert(far.begin(), far.end());
+	}
 	// A child with no timestamp of its own is dated through a foreign key
 	// (line_items are dated by their transaction), so the table holding that
 	// clock has to be loaded even though it is not itself a child of the entity.
@@ -895,6 +908,54 @@ static pql::Database LoadDatabase(ClientContext &context, const pql::Statement &
 
 	const std::string entity_up = pql::ToUpper(stmt.entity_table);
 
+	// HOPS = 2 also reads the short text columns of those tables (a status, a
+	// phase), as shares. Which ones: at TRAIN, those with few distinct values; at
+	// PREDICT, exactly the ones the model was built on, whatever they hold now.
+	std::set<std::string> text_cols; // "TABLE.COLUMN", upper case
+	if (hops >= 2 && model) {
+		for (const auto &la : model->features.link_aggs) {
+			for (size_t m = 0; m < la.mean_names.size(); m++) {
+				if (!la.mean_cat[m].empty()) {
+					const std::string tn = la.mean_hop_table[m].empty() ? la.child_table : la.mean_hop_table[m];
+					text_cols.insert(pql::ToUpper(tn) + "." + pql::ToUpper(la.mean_names[m]));
+				}
+			}
+		}
+	} else if (hops >= 2) {
+		for (const auto &t : schema) {
+			const std::string tup = pql::ToUpper(t.name);
+			if (t.schema.empty() || !want.count(tup) || tup == entity_up) {
+				continue;
+			}
+			std::string select;
+			std::vector<size_t> cols;
+			for (size_t c = 0; c < t.columns.size(); c++) {
+				if (t.types[c] == pql::ColType::CATEGORY) {
+					select += std::string(select.empty() ? "" : ", ") + "approx_count_distinct(" +
+					          pql::QuoteIdent(t.columns[c]) + ")";
+					cols.push_back(c);
+				}
+			}
+			if (cols.empty()) {
+				continue;
+			}
+			auto res = con.Query("SELECT " + select + " FROM " + t.Qualified());
+			if (!res || res->HasError()) {
+				continue;
+			}
+			auto chunk = res->Fetch();
+			if (!chunk || chunk->size() == 0) {
+				continue;
+			}
+			for (size_t k = 0; k < cols.size(); k++) {
+				const Value v = chunk->GetValue(k, 0);
+				if (!v.IsNull() && v.GetValue<int64_t>() <= 32) {
+					text_cols.insert(tup + "." + pql::ToUpper(t.columns[cols[k]]));
+				}
+			}
+		}
+	}
+
 	pql::Database db;
 	for (const auto &t : schema) {
 		if (t.schema.empty() || !want.count(pql::ToUpper(t.name))) {
@@ -902,7 +963,17 @@ static pql::Database LoadDatabase(ClientContext &context, const pql::Statement &
 		}
 		// The entity's own text columns are features, so they are read. Elsewhere a
 		// text column is still only read when a filter or a key names it.
-		const bool is_entity = pql::ToUpper(t.name) == entity_up || pql::ToUpper(t.name) == resource_up;
+		bool is_entity = pql::ToUpper(t.name) == entity_up || pql::ToUpper(t.name) == resource_up;
+		if (!is_entity && hops >= 2) {
+			// A table the entity points at describes the entity's rows (see below),
+			// so its text is read like the entity's own.
+			for (const auto &fk : all_fks) {
+				if (same(fk.child_table, stmt.entity_table) && same(fk.parent_table, t.name)) {
+					is_entity = true;
+					break;
+				}
+			}
+		}
 		std::vector<size_t> keep;
 		for (size_t c = 0; c < t.columns.size(); c++) {
 			const pql::ColType ty = t.types[c];
@@ -911,6 +982,9 @@ static pql::Database LoadDatabase(ClientContext &context, const pql::Statement &
 			}
 			const std::string up = pql::ToUpper(t.columns[c]);
 			bool needed = ty != pql::ColType::CATEGORY || is_entity;
+			if (!needed && text_cols.count(pql::ToUpper(t.name) + "." + up)) {
+				needed = true;
+			}
 			if (!needed && filter_cols.count(up)) {
 				needed = true;
 			}
@@ -944,6 +1018,113 @@ static pql::Database LoadDatabase(ClientContext &context, const pql::Statement &
 		if (db.Find(fk.child_table) >= 0 && db.Find(fk.parent_table) >= 0) {
 			db.fks.push_back(fk);
 		}
+	}
+	// HOPS = 2: a row that points at a parent is described by the parent's columns
+	// as well as its own. A panel row about customer 42 is a row about a customer
+	// in Lyon on the premium plan, and saying so should not take a join written by
+	// hand. The parent's columns are copied onto the entity under their own names;
+	// one the entity already has is left alone. A key the parent holds to a third
+	// table comes along as a key, so the row also belongs to the customer's region.
+	if (hops >= 2) {
+		const int ei = db.Find(stmt.entity_table);
+		std::vector<pql::ForeignKey> carried;
+		for (const auto &fk : all_fks) {
+			const int pi = db.Find(fk.parent_table);
+			if (!same(fk.child_table, stmt.entity_table) || same(fk.parent_table, stmt.entity_table) || pi < 0) {
+				continue;
+			}
+			pql::Frame &ent = db.tables[(size_t)ei];
+			const pql::Frame &par = db.tables[(size_t)pi];
+			const int ck = ent.Find(fk.child_column), pk = par.Find(fk.parent_column);
+			if (ck < 0 || pk < 0) {
+				continue;
+			}
+			const pql::Column &ckc = ent.columns[(size_t)ck];
+			const pql::Column &pkc = par.columns[(size_t)pk];
+			const bool text_key = ckc.type == pql::ColType::CATEGORY && pkc.type == pql::ColType::CATEGORY;
+			if (!text_key && (ckc.type == pql::ColType::CATEGORY || pkc.type == pql::ColType::CATEGORY)) {
+				continue;
+			}
+			std::vector<uint32_t> at(ent.nrows, UINT32_MAX);
+			if (text_key) {
+				std::unordered_map<std::string, uint32_t> rows;
+				for (size_t r = 0; r < par.nrows; r++) {
+					if (pkc.valid[r]) {
+						rows.emplace(pkc.dict.values[pkc.code[r]], (uint32_t)r);
+					}
+				}
+				for (size_t r = 0; r < ent.nrows; r++) {
+					if (ckc.valid[r]) {
+						auto it = rows.find(ckc.dict.values[ckc.code[r]]);
+						if (it != rows.end()) {
+							at[r] = it->second;
+						}
+					}
+				}
+			} else {
+				std::unordered_map<int64_t, uint32_t> rows;
+				rows.reserve(par.nrows * 2);
+				for (size_t r = 0; r < par.nrows; r++) {
+					if (pkc.valid[r]) {
+						rows.emplace(pql::NumericKey(pkc.num[r]), (uint32_t)r);
+					}
+				}
+				for (size_t r = 0; r < ent.nrows; r++) {
+					if (ckc.valid[r]) {
+						auto it = rows.find(pql::NumericKey(ckc.num[r]));
+						if (it != rows.end()) {
+							at[r] = it->second;
+						}
+					}
+				}
+			}
+			const size_t npar_cols = par.columns.size();
+			for (size_t c = 0; c < npar_cols; c++) {
+				const pql::Column &pc = db.tables[(size_t)pi].columns[c];
+				// The parent's clocks stay behind: a second timestamp on the entity
+				// would compete with its anchor, and none of them is a feature.
+				if ((int)c == pk || pc.type == pql::ColType::TIMESTAMP || pc.type == pql::ColType::INVALID ||
+				    db.tables[(size_t)ei].Find(pc.name) >= 0) {
+					continue;
+				}
+				pql::Column nc;
+				nc.name = pc.name;
+				nc.type = pc.type;
+				nc.dict = pc.dict;
+				const size_t n = db.tables[(size_t)ei].nrows;
+				nc.valid.assign(n, 0);
+				if (!pc.num.empty()) {
+					nc.num.assign(n, 0.0);
+				}
+				if (!pc.code.empty()) {
+					nc.code.assign(n, 0u);
+				}
+				for (size_t r = 0; r < n; r++) {
+					const uint32_t src = at[r];
+					if (src == UINT32_MAX || !pc.valid[src]) {
+						continue;
+					}
+					nc.valid[r] = 1;
+					if (!pc.num.empty()) {
+						nc.num[r] = pc.num[src];
+					}
+					if (!pc.code.empty()) {
+						nc.code[r] = pc.code[src];
+					}
+				}
+				for (const auto &fk2 : all_fks) {
+					if (same(fk2.child_table, fk.parent_table) &&
+					    pql::ToUpper(fk2.child_column) == pql::ToUpper(pc.name) && db.Find(fk2.parent_table) >= 0 &&
+					    !same(fk2.parent_table, stmt.entity_table)) {
+						pql::ForeignKey up = fk2;
+						up.child_table = db.tables[(size_t)ei].name;
+						carried.push_back(up);
+					}
+				}
+				db.tables[(size_t)ei].columns.push_back(std::move(nc));
+			}
+		}
+		db.fks.insert(db.fks.end(), carried.begin(), carried.end());
 	}
 	db.BuildLinks(stmt.graph_tables);
 	return db;
@@ -1124,7 +1305,7 @@ static void RunPredictStmt(ClientContext &context, pql::Statement &stmt, PqlBind
 	if (effective.entity_table.empty()) {
 		effective.entity_table = model->spec_stmt.entity_table;
 	}
-	pql::Database db = LoadDatabase(context, effective);
+	pql::Database db = LoadDatabase(context, effective, model.get());
 	auto preds = pql::RunPredict(db, *model, effective);
 
 	// Echo an identifying column alongside the prediction so a result row can be
@@ -1187,7 +1368,7 @@ static void RunExplainStmt(ClientContext &context, pql::Statement &stmt, PqlBind
 	if (effective.entity_table.empty()) {
 		effective.entity_table = model->spec_stmt.entity_table;
 	}
-	pql::Database db = LoadDatabase(context, effective);
+	pql::Database db = LoadDatabase(context, effective, model.get());
 	auto imp = pql::RunExplain(db, *model, effective);
 	bind.names = {Identifier("feature"), Identifier("slots"), Identifier("importance")};
 	bind.types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::DOUBLE};
@@ -1212,7 +1393,7 @@ static void RunBacktestStmt(ClientContext &context, pql::Statement &stmt, PqlBin
 	if (effective.entity_table.empty()) {
 		effective.entity_table = model->spec_stmt.entity_table;
 	}
-	pql::Database db = LoadDatabase(context, effective);
+	pql::Database db = LoadDatabase(context, effective, model.get());
 	auto rows = pql::RunBacktest(db, *model, effective);
 
 	const pql::Frame &entity = db.At(effective.entity_table);
@@ -1235,6 +1416,231 @@ static void RunBacktestStmt(ClientContext &context, pql::Statement &stmt, PqlBin
 	}
 }
 
+// ---------------------------------------------------------------------------
+// SAMPLE
+// ---------------------------------------------------------------------------
+
+// What SAMPLE reads from its tables, in the shape the sampler wants: things
+// numbered from zero, and groups and points holding indices into `pairs`.
+struct SampleInput {
+	std::vector<pql::SamplePair> pairs;
+	std::vector<Value> left, right;  // the two MATCH values of each pair, as they were read
+	vector<LogicalType> match_types; // and the types of those two columns
+	std::vector<pql::SampleGroup> groups;
+	std::vector<pql::SamplePoint> points;
+	int32_t things = 0;
+};
+
+// Reads the tables a SAMPLE statement names, with plain queries: every piece of
+// evidence is already a number in a column, so there is nothing to featurize
+// and no model to load. The candidate pairs come first, because the other two
+// tables refer to them.
+class SampleReader {
+public:
+	SampleReader(ClientContext &context, const pql::SampleSpec &spec, const std::string &pairs_table)
+	    : context_(context), spec_(spec), con_(DatabaseInstance::GetDatabase(context)) {
+		ReadPairs(pairs_table);
+		if (!spec_.groups.empty()) {
+			ReadGroups();
+		}
+		if (!spec_.points.empty()) {
+			ReadPoints();
+		}
+		in.things = (int32_t)thing_id_.size();
+	}
+
+	SampleInput in;
+
+private:
+	// Runs a query and hands every row to `row(chunk, i)`. Returns the column types.
+	template <class F>
+	vector<LogicalType> EachRow(const std::string &sql, const char *what, F &&row) {
+		auto result = con_.Query(sql);
+		if (result->HasError()) {
+			throw InvalidInputException("pql: SAMPLE could not read %s: %s", what, result->GetError());
+		}
+		while (true) {
+			auto chunk = result->Fetch();
+			if (!chunk || chunk->size() == 0) {
+				break;
+			}
+			for (idx_t i = 0; i < chunk->size(); i++) {
+				row(*chunk, i);
+			}
+		}
+		CheckCancelled(context_);
+		return result->GetTypes();
+	}
+
+	// "SELECT id, a, b, CAST(score AS DOUBLE) FROM table WHERE id IS NOT NULL": the
+	// shape of both the TOGETHER and the APART table.
+	static std::string SetQuery(const std::string &table, const std::string &id, const std::string &a,
+	                            const std::string &b, const std::string &score) {
+		const std::string q = pql::QuoteIdent(id);
+		return "SELECT " + q + ", " + pql::QuoteIdent(a) + ", " + pql::QuoteIdent(b) + ", CAST(" +
+		       pql::QuoteIdent(score) + " AS DOUBLE) FROM " + pql::QuoteIdent(table) + " WHERE " + q + " IS NOT NULL";
+	}
+
+	// Things are whatever the two MATCH columns hold; they are numbered as they appear.
+	int32_t ThingOf(const Value &v) {
+		return thing_id_.emplace(v.ToString(), (int32_t)thing_id_.size()).first->second;
+	}
+	static uint64_t PairKey(int32_t a, int32_t b) {
+		return ((uint64_t)(uint32_t)std::min(a, b) << 32) | (uint64_t)(uint32_t)std::max(a, b);
+	}
+	// The candidate pair joining these two values, either way round, or -1 when there is none.
+	int32_t PairOf(const Value &a, const Value &b) const {
+		if (a.IsNull() || b.IsNull()) {
+			return -1;
+		}
+		auto ia = thing_id_.find(a.ToString()), ib = thing_id_.find(b.ToString());
+		if (ia == thing_id_.end() || ib == thing_id_.end()) {
+			return -1;
+		}
+		auto it = pair_id_.find(PairKey(ia->second, ib->second));
+		return it == pair_id_.end() ? -1 : it->second;
+	}
+	static double Score(const Value &v, const char *what, const std::string &name) {
+		if (v.IsNull() || !std::isfinite(v.GetValue<double>())) {
+			throw InvalidInputException("pql: SAMPLE needs a finite score for %s %s", what, name);
+		}
+		return v.GetValue<double>();
+	}
+
+	void ReadPairs(const std::string &table) {
+		const std::string sql = "SELECT " + pql::QuoteIdent(spec_.a) + ", " + pql::QuoteIdent(spec_.b) + ", CAST(" +
+		                        pql::QuoteIdent(spec_.weight) + " AS DOUBLE) FROM " + pql::QuoteIdent(table);
+		in.match_types = EachRow(sql, "the candidate pairs", [&](DataChunk &chunk, idx_t i) {
+			const Value va = chunk.GetValue(0, i), vb = chunk.GetValue(1, i), vw = chunk.GetValue(2, i);
+			if (va.IsNull() || vb.IsNull()) {
+				return; // a row that names no pair proposes nothing
+			}
+			if (vw.IsNull() || !std::isfinite(vw.GetValue<double>())) {
+				throw InvalidInputException("pql: SAMPLE needs a finite weight on every pair; (%s, %s) has none",
+				                            va.ToString(), vb.ToString());
+			}
+			pql::SamplePair p;
+			p.a = ThingOf(va);
+			p.b = ThingOf(vb);
+			p.weight = vw.GetValue<double>();
+			if (p.a == p.b) {
+				throw InvalidInputException("pql: SAMPLE cannot pair %s with itself", va.ToString());
+			}
+			if (!pair_id_.emplace(PairKey(p.a, p.b), (int32_t)in.pairs.size()).second) {
+				throw InvalidInputException("pql: SAMPLE found the pair (%s, %s) twice; keep one row per pair, for "
+				                            "example WHERE %s < %s",
+				                            va.ToString(), vb.ToString(), spec_.a, spec_.b);
+			}
+			in.pairs.push_back(p);
+			in.left.push_back(va);
+			in.right.push_back(vb);
+		});
+		in.match_types.resize(2);
+	}
+
+	// TOGETHER: one group per value of the group column, its rows read side by
+	// side. A group naming a pair that is not a candidate can never be complete,
+	// so it is left out whole.
+	void ReadGroups() {
+		const std::string sql = SetQuery(spec_.groups, spec_.group, spec_.group_a, spec_.group_b, spec_.score) +
+		                        " ORDER BY " + pql::QuoteIdent(spec_.group);
+		std::string current;
+		bool open = false, usable = true;
+		auto close = [&]() {
+			if (open && !usable) {
+				in.groups.pop_back();
+			}
+		};
+		EachRow(sql, "the groups", [&](DataChunk &chunk, idx_t i) {
+			const std::string name = chunk.GetValue(0, i).ToString();
+			const double score = Score(chunk.GetValue(3, i), "group", name);
+			if (!open || name != current) {
+				close();
+				in.groups.emplace_back();
+				in.groups.back().score = score;
+				current = name;
+				open = usable = true;
+			} else if (in.groups.back().score != score) {
+				throw InvalidInputException("pql: group %s has two different scores; a group has one", name);
+			}
+			const int32_t pair = PairOf(chunk.GetValue(1, i), chunk.GetValue(2, i));
+			if (pair < 0) {
+				usable = false;
+			} else {
+				in.groups.back().pairs.push_back(pair);
+			}
+		});
+		close();
+	}
+
+	// APART: which pairs meet at which point. A row naming a pair that is not a
+	// candidate says nothing, since that pair is never chosen.
+	void ReadPoints() {
+		const std::string sql = SetQuery(spec_.points, spec_.point, spec_.point_a, spec_.point_b, spec_.point_score);
+		std::unordered_map<std::string, int32_t> point_id;
+		EachRow(sql, "the points", [&](DataChunk &chunk, idx_t i) {
+			const std::string name = chunk.GetValue(0, i).ToString();
+			const double score = Score(chunk.GetValue(3, i), "point", name);
+			auto slot = point_id.emplace(name, (int32_t)in.points.size());
+			if (slot.second) {
+				in.points.emplace_back();
+				in.points.back().score = score;
+			} else if (in.points[(size_t)slot.first->second].score != score) {
+				throw InvalidInputException("pql: point %s has two different scores; a point has one", name);
+			}
+			const int32_t pair = PairOf(chunk.GetValue(1, i), chunk.GetValue(2, i));
+			if (pair >= 0) {
+				in.points[(size_t)slot.first->second].pairs.push_back(pair);
+			}
+		});
+	}
+
+	ClientContext &context_;
+	const pql::SampleSpec &spec_;
+	Connection con_;
+	std::unordered_map<std::string, int32_t> thing_id_;
+	std::unordered_map<uint64_t, int32_t> pair_id_; // the two things of a pair -> its index
+};
+
+// SAMPLE: read the tables, draw, and return the chosen pairs, one row each. With
+// trace = 1 the rows are the winning chain's moves instead.
+static void RunSampleStmt(ClientContext &context, pql::Statement &stmt, PqlBindData &bind) {
+	const pql::SampleSpec &spec = stmt.sample;
+	const SampleInput in = SampleReader(context, spec, stmt.entity_table).in;
+
+	pql::SampleOptions opt;
+	opt.chains = (int)spec.chains;
+	opt.sweeps = (int)spec.sweeps;
+	opt.seed = (uint64_t)spec.seed;
+	opt.trace = spec.trace;
+	pql::SampleResult out;
+	if (!in.pairs.empty()) {
+		pql::MatchSampler sampler(in.things, in.pairs, in.groups, in.points);
+		out = sampler.Run(opt, [&context]() { CheckCancelled(context); });
+	}
+
+	if (spec.trace) {
+		bind.names = {Identifier("step"), Identifier("sweep"),  Identifier(spec.a),
+		              Identifier(spec.b), Identifier("chosen"), Identifier("objective")};
+		bind.types = {LogicalType::BIGINT, LogicalType::BIGINT,  in.match_types[0],
+		              in.match_types[1],   LogicalType::BOOLEAN, LogicalType::DOUBLE};
+		bind.Begin(context);
+		int64_t step = 0;
+		for (const pql::SampleMove &m : out.moves) {
+			bind.Emit({Value::BIGINT(++step), Value::BIGINT(m.sweep), in.left[(size_t)m.pair], in.right[(size_t)m.pair],
+			           Value::BOOLEAN(m.added), Value::DOUBLE(m.objective)});
+		}
+		return;
+	}
+	bind.names = {Identifier(spec.a), Identifier(spec.b), Identifier("weight"), Identifier("objective")};
+	bind.types = {in.match_types[0], in.match_types[1], LogicalType::DOUBLE, LogicalType::DOUBLE};
+	bind.Begin(context);
+	for (int32_t r : out.chosen) {
+		bind.Emit({in.left[(size_t)r], in.right[(size_t)r], Value::DOUBLE(in.pairs[(size_t)r].weight),
+		           Value::DOUBLE(out.objective)});
+	}
+}
+
 // A plan, or with EXPLAIN its totals. The plan is one row per entity it acts on
 // (every candidate when CHOOSE is used, with the value chosen), keyed and
 // anchored the way PREDICT's rows are, so it joins back the same way.
@@ -1254,7 +1660,7 @@ static void RunOptimizeStmt(ClientContext &context, pql::Statement &stmt, PqlBin
 	if (model) {
 		load.target = model->spec_stmt.target;
 	}
-	pql::Database db = LoadDatabase(context, load);
+	pql::Database db = LoadDatabase(context, load, model.get());
 	const auto out = pql::RunOptimize(db, model.get(), stmt, [&context]() { CheckCancelled(context); });
 	const pql::OptimizeSpec &spec = stmt.optimize;
 
@@ -1488,6 +1894,9 @@ static unique_ptr<FunctionData> PqlBind(ClientContext &context, TableFunctionBin
 	case pql::StmtKind::OPTIMIZE:
 		RunOptimizeStmt(context, stmt, *bind);
 		break;
+	case pql::StmtKind::SAMPLE:
+		RunSampleStmt(context, stmt, *bind);
+		break;
 	case pql::StmtKind::DROP_MODEL: {
 		bool dropped;
 		{
@@ -1589,7 +1998,7 @@ static ParserExtensionParseResult PqlParseFunction(ParserExtensionInfo *, const 
 	const std::string second = tokens.size() > 1 ? pql::ToUpper(tokens[1].text) : "";
 	// EXPLAIN is matched only with MODEL or OPTIMIZE after it, so DuckDB's own
 	// EXPLAIN keeps working on every other statement.
-	const bool ours = first == "TRAIN" || first == "PREDICT" || first == "OPTIMIZE" ||
+	const bool ours = first == "TRAIN" || first == "PREDICT" || first == "OPTIMIZE" || first == "SAMPLE" ||
 	                  (first == "BACKTEST" && second == "MODEL") ||
 	                  (first == "EXPLAIN" && (second == "MODEL" || second == "OPTIMIZE")) ||
 	                  (first == "DROP" && second == "MODEL") || (first == "SHOW" && second == "MODELS");

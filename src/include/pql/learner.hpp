@@ -109,6 +109,16 @@ struct Learner {
 	virtual ~Learner() = default;
 	virtual const char *Arch() const = 0;
 	virtual void Fit(const FitContext &ctx, TrainReport &rep) = 0;
+	// REFIT = 1. The validation fold has done its job once it has chosen how long
+	// to train, and it is the most recent labelled data there is. Fit again on
+	// every row before the test fold, for as long as validation chose; `all` has
+	// those rows as its training fold and no validation fold. The reported
+	// validation metric stays the first fit's: this one was never validated, only
+	// sized. The default does nothing, which leaves the first fit in place.
+	virtual void Refit(const FitContext &all, TrainReport &rep) {
+		(void)all;
+		(void)rep;
+	}
 	virtual void Score(const ScoreContext &ctx, const std::vector<size_t> &rows, std::vector<double> &out) const = 0;
 	// Whether EXPLAIN can shuffle the dense feature groups it was trained on.
 	virtual bool Explainable() const = 0;
@@ -199,6 +209,24 @@ struct Model {
 		return bytes;
 	}
 };
+
+// A context like `c` but training under a different statement (a changed option).
+inline FitContext WithStatement(const FitContext &c, const Statement &stmt) {
+	return FitContext {c.db,   c.entity,     stmt,         c.features,     c.ds,   c.train,  c.val,
+	                   c.test, c.anchor_col, c.target_col, c.train_cutoff, c.seed, c.target, c.cancelled};
+}
+inline void SetOption(Statement &stmt, const char *key, double value) {
+	Literal l;
+	l.kind = Literal::Kind::NUMBER;
+	l.number = value;
+	stmt.options.kv[key] = l;
+}
+// Take the test-fold numbers of a second fit, leaving the rest of the report.
+inline void AdoptTest(const TrainReport &from, TrainReport &rep) {
+	rep.test_metric = from.test_metric;
+	rep.pr_auc = from.pr_auc;
+	rep.baseline_metric = from.baseline_metric;
+}
 
 // The algorithm a statement asks for; defined with the learners, in train.hpp.
 inline std::unique_ptr<Learner> MakeLearner(const Statement &stmt);

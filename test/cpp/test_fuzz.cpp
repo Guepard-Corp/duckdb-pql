@@ -31,6 +31,8 @@ static const char *kSeeds[] = {
     "EXPLAIN MODEL m FOR users WHERE a IS NOT NULL",
     "TRAIN MODEL g PREDICT COUNT(o) FOR p EVERY 7 DAYS HORIZON 30 DAYS",
     "SHOW MODELS",
+    "SAMPLE pairs MATCH edge WITH partner MAXIMIZE SUM(weight) TOGETHER corners (corner, edge, partner) SCORE score "
+    "APART points (point, edge, partner) SCORE score OPTIONS (chains = 4, sweeps = 50, seed = 3, trace = 1)",
     "DROP MODEL m",
     "PREDICT users.x FOR users WHERE NOT (a = 1 OR b < 2) AND c >= 3 USING MODEL m",
     "OPTIMIZE trucks WHERE status = 'active' MAXIMIZE SUM(prediction * 4200 - service_cost) "

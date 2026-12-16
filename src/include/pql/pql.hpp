@@ -61,6 +61,15 @@
 //               CASE WHEN <filter> THEN <expr> ... [ELSE <expr>] END, and
 //               CASE <ref> WHEN <literal> THEN <expr> ... [ELSE <expr>] END
 //
+//   sample_stmt :=
+//       SAMPLE <table>                     -- one row per candidate pair
+//       MATCH <ident> WITH <ident>         -- the two columns naming the things
+//       MAXIMIZE SUM ( <ident> )           -- the pair's weight
+//       [ TOGETHER <table> ( <ident>, <ident>, <ident> ) SCORE <ident> ]
+//       [ APART    <table> ( <ident>, <ident>, <ident> ) SCORE <ident> ]
+//       [ OPTIONS ( <ident> = <integer> [, ...] ) ]
+//     It takes no model; see sample.hpp.
+//
 //   interval := <integer> ( DAY | DAYS | WEEK | WEEKS | MONTH | MONTHS |
 //                           YEAR | YEARS | HOUR | HOURS )
 //
@@ -111,8 +120,11 @@
 #include "pql/learner.hpp"
 #include "pql/mlp.hpp"
 #include "pql/sage.hpp"
+#include "pql/gbt.hpp"
+#include "pql/blend.hpp"
 #include "pql/train.hpp"
 #include "pql/predict.hpp"
 #include "pql/solver.hpp"
 #include "pql/assign.hpp"
 #include "pql/optimize.hpp"
+#include "pql/sample.hpp"

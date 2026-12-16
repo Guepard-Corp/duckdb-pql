@@ -1,0 +1,162 @@
+# name: test/sql/pql_learners.test
+# description: The tree and hybrid learners, and a panel with label history, HOPS, REFIT and ENSEMBLE
+# group: [sql]
+
+require pql
+
+statement ok
+CREATE TABLE products AS
+  SELECT i AS id, (i % 5) * 10.0 + 5 AS price,
+         CASE WHEN i % 3 = 0 THEN 'toy' WHEN i % 3 = 1 THEN 'book' ELSE 'tool' END AS kind
+  FROM range(40) t(i);
+
+statement ok
+CREATE TABLE users AS SELECT i AS id, (i % 13) * 1.0 AS tenure FROM range(400) t(i);
+
+statement ok
+CREATE TABLE events AS
+  SELECT row_number() OVER () AS id, u.id AS user_id, ((u.id * 7 + k) % 40) AS product_id,
+         TIMESTAMP '2023-01-01' + INTERVAL '1 day' * ((k * 37 + u.id * 11) % 330) AS ts,
+         10.0 + (u.id % 7) + k % 3 AS amount
+  FROM users u, range(30) r(k)
+  WHERE k < 3 + (u.id % 17);
+
+# a panel: one row per user per month, asking about the 30 days after its date
+statement ok
+CREATE TABLE t AS
+  SELECT row_number() OVER (ORDER BY d, u.id) AS id, u.id AS user_id, d AS date,
+         (SELECT count(*) FROM events e WHERE e.user_id = u.id AND e.ts > d AND e.ts <= d + INTERVAL 30 DAY) AS n_next,
+         CASE WHEN d < TIMESTAMP '2023-08-01' THEN 'train' WHEN d < TIMESTAMP '2023-10-01' THEN 'val' ELSE 'test' END AS split
+  FROM users u, (SELECT TIMESTAMP '2023-03-01' + INTERVAL '1 month' * m AS d FROM range(8) r(m)) dd;
+
+statement ok
+ALTER TABLE t ADD COLUMN label INTEGER;
+
+statement ok
+UPDATE t SET label = (n_next > 0)::INT;
+
+# trees alone learn the panel
+query I
+SELECT CAST(val >= 0.9 AND test >= 0.9 AS INTEGER) FROM pql_exec('TRAIN MODEL g PREDICT t.label FOR t AT date HORIZON 30 DAYS EXCLUDE (id, split, n_next) SPLIT TEMPORAL VALIDATE FROM ''2023-08-01'' TEST FROM ''2023-10-01'' OPTIONS (arch = ''gbt'', seed = 1)');
+----
+1
+
+# the same statement and seed give the same model
+query I
+SELECT CAST(abs(test - (SELECT test FROM pql_exec('TRAIN MODEL g2 PREDICT t.label FOR t AT date HORIZON 30 DAYS EXCLUDE (id, split, n_next) SPLIT TEMPORAL VALIDATE FROM ''2023-08-01'' TEST FROM ''2023-10-01'' OPTIONS (arch = ''gbt'', seed = 1)'))) < 1e-12 AS INTEGER)
+FROM pql_exec('TRAIN MODEL g3 PREDICT t.label FOR t AT date HORIZON 30 DAYS EXCLUDE (id, split, n_next) SPLIT TEMPORAL VALIDATE FROM ''2023-08-01'' TEST FROM ''2023-10-01'' OPTIONS (arch = ''gbt'', seed = 1)');
+----
+1
+
+# the hybrid, with two hops, a refit on train and validation, and two networks
+query I
+SELECT CAST(val >= 0.9 AND test >= 0.9 AS INTEGER) FROM pql_exec('TRAIN MODEL a PREDICT t.label FOR t AT date HORIZON 30 DAYS EXCLUDE (id, split, n_next) SPLIT TEMPORAL VALIDATE FROM ''2023-08-01'' TEST FROM ''2023-10-01'' OPTIONS (arch = ''auto'', hops = 2, refit = 1, ensemble = 2, seed = 1)');
+----
+1
+
+# HOPS = 2 widens the feature set: the product behind each event is read too
+query I
+SELECT CAST((SELECT features FROM pql_models() WHERE model = 'a') > (SELECT features FROM pql_models() WHERE model = 'g') AS INTEGER);
+----
+1
+
+query I
+SELECT CAST(count(*) > 0 AS INTEGER) FROM pql_exec('EXPLAIN MODEL a') WHERE feature LIKE '%products%';
+----
+1
+
+# HORIZON on a column brings the row's own earlier labels in as features
+query I
+SELECT CAST(count(*) > 0 AS INTEGER) FROM pql_exec('EXPLAIN MODEL g') WHERE feature LIKE '%label%';
+----
+1
+
+# predictions come back for exactly the rows asked, as probabilities
+query III
+SELECT count(*), CAST(min(prediction) >= 0 AS INTEGER), CAST(max(prediction) <= 1 AS INTEGER)
+FROM pql_exec('PREDICT t.label FOR t WHERE split = ''test'' USING MODEL a');
+----
+400	1	1
+
+# a count is fitted on absolute error and beats the constant baseline
+query I
+SELECT CAST(metric = 'mae' AND test < baseline AS INTEGER) FROM pql_exec('TRAIN MODEL r PREDICT t.n_next FOR t AT date HORIZON 30 DAYS EXCLUDE (id, split, label) SPLIT TEMPORAL VALIDATE FROM ''2023-08-01'' TEST FROM ''2023-10-01'' OPTIONS (arch = ''auto'', hops = 2, seed = 1)');
+----
+1
+
+# and its predictions are higher for the rows that went on to have events
+query I
+SELECT CAST(avg(CASE WHEN t.n_next > 0 THEN p.prediction END) > avg(CASE WHEN t.n_next = 0 THEN p.prediction END) + 0.5 AS INTEGER)
+FROM pql_exec('PREDICT t.n_next FOR t WHERE split = ''test'' USING MODEL r') p JOIN t ON t.id = p.id::BIGINT;
+----
+1
+
+# LADDER = 1: a count with few distinct values, asked as "at least 1?", "at least 2?", ...
+# Validation chooses between that answer and the usual one, so it is never the worse of the two there.
+query I
+SELECT CAST(val <= (SELECT val FROM pql_exec('TRAIN MODEL n0 PREDICT t.n_next FOR t AT date HORIZON 30 DAYS EXCLUDE (id, split, label) SPLIT TEMPORAL VALIDATE FROM ''2023-08-01'' TEST FROM ''2023-10-01'' OPTIONS (arch = ''auto'', seed = 1)')) + 1e-12 AS INTEGER)
+FROM pql_exec('TRAIN MODEL n1 PREDICT t.n_next FOR t AT date HORIZON 30 DAYS EXCLUDE (id, split, label) SPLIT TEMPORAL VALIDATE FROM ''2023-08-01'' TEST FROM ''2023-10-01'' OPTIONS (arch = ''auto'', ladder = 1, refit = 1, seed = 1)');
+----
+1
+
+# its predictions are usable numbers, one per asked row
+query I
+SELECT CAST(count(*) = 400 AND min(prediction) >= 0 AS INTEGER) FROM pql_exec('PREDICT t.n_next FOR t WHERE split = ''test'' USING MODEL n1');
+----
+1
+
+# a forecast target works with the trees and the hybrid as well
+statement ok
+ALTER TABLE users ADD COLUMN seen_at TIMESTAMP;
+
+statement ok
+UPDATE users SET seen_at = TIMESTAMP '2023-04-01' + INTERVAL '1 day' * (id % 150);
+
+query I
+SELECT CAST(test < baseline AS INTEGER) FROM pql_exec('TRAIN MODEL f PREDICT COUNT(events) FOR users AT seen_at HORIZON 60 DAYS OPTIONS (arch = ''gbt'', seed = 1)');
+----
+1
+
+query I
+SELECT CAST(test < baseline AS INTEGER) FROM pql_exec('TRAIN MODEL fa PREDICT COUNT(events) FOR users AT seen_at HORIZON 60 DAYS OPTIONS (arch = ''auto'', seed = 1)');
+----
+1
+
+# BACKTEST and EXPLAIN read a hybrid model like any other
+query I
+SELECT CAST(count(*) > 0 AS INTEGER) FROM pql_exec('BACKTEST MODEL a');
+----
+1
+
+# option bounds
+statement error
+SELECT * FROM pql_exec('TRAIN MODEL bad PREDICT t.label FOR t AT date HORIZON 30 DAYS OPTIONS (hops = 3)');
+----
+HOPS
+
+statement error
+SELECT * FROM pql_exec('TRAIN MODEL bad PREDICT t.label FOR t AT date HORIZON 30 DAYS OPTIONS (ensemble = 0)');
+----
+ENSEMBLE
+
+statement error
+SELECT * FROM pql_exec('TRAIN MODEL bad PREDICT t.label FOR t AT date HORIZON 30 DAYS OPTIONS (ladder = 2)');
+----
+LADDER
+
+statement error
+SELECT * FROM pql_exec('TRAIN MODEL bad PREDICT t.label FOR t AT date HORIZON 30 DAYS OPTIONS (arch = ''forest'')');
+----
+ARCH
+
+# HORIZON on a column needs a date to measure it from
+statement error
+SELECT * FROM pql_exec('TRAIN MODEL bad PREDICT t.label FOR t HORIZON 30 DAYS');
+----
+meaningless
+
+# OPTIMIZE plans from a hybrid model's predictions
+query I
+SELECT count(*) FROM pql_exec('OPTIMIZE users MAXIMIZE SUM(prediction * 10 - tenure) SUBJECT TO COUNT(*) <= 5 USING MODEL fa');
+----
+5

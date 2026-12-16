@@ -8,7 +8,7 @@ TRAIN [OR REPLACE] MODEL <name>
   FOR <table> [AS <alias>]
   [ WHERE <filter> ]                        -- which entities take part
   [ AT <column> | EVERY <n> <unit> ]        -- anchor: read one, or generate them
-  [ HORIZON <n> <unit> ]                    -- how far ahead
+  [ HORIZON <n> <unit> ]                    -- how far ahead (on a column: when its value becomes known)
   [ USING GRAPH (<table>, ...) ]            -- restrict which tables are used
   [ EXCLUDE (<column>, ...) ]               -- columns the model must not see
   [ SPLIT TEMPORAL VALIDATE FROM <ts> TEST FROM <ts> ]
@@ -39,6 +39,13 @@ DROP MODEL [IF EXISTS] <name>
   <total> := SUM(<expression>) [ FILTER (WHERE <filter>) ]
            | COUNT(*)          [ FILTER (WHERE <filter>) ]
   with ASSIGN, each limit is per resource:  <total> PER <column> (<= | >=) (<number> | resource.<column>)
+
+SAMPLE <table>                            -- one row per pair that might belong together
+  MATCH <column> WITH <column>              -- the two things a row pairs
+  MAXIMIZE SUM(<column>)                    -- the pair's weight
+  [ TOGETHER <table> (<group>, <column>, <column>) SCORE <column> ]   -- pairs that score as a set
+  [ APART <table> (<point>, <column>, <column>) SCORE <column> ]      -- pairs that must not meet
+  [ OPTIONS (chains = <n>, sweeps = <n>, seed = <n>, trace = 0 | 1) ]
 
 SELECT * FROM pql_models()               -- the models in this session
 ```
@@ -280,11 +287,64 @@ PREDICT COUNT(txns) FOR accounts WHERE balance < -100 USING MODEL churn;
 | `BATCH` | 64 | 1 to 65536 |
 | `SEED` | 42 | any |
 | `MEAN_COLS` | 3 | 0 to 64 |
-| `ARCH` | `mlp` | `mlp` or `sage` |
+| `ARCH` | `mlp` | `mlp`, `sage`, `gbt` (gradient-boosted trees) or `auto` (the network and the trees, mixed by the validation fold) |
 | `LAYERS` | 1 | 1 or 2 (`sage` only) |
 | `MAX_CATEGORIES` | 16 | 0 to 4096; above it a text column is frequency-encoded rather than given a slot per value |
 | `L2` | 0 | 0 to 1; decoupled weight decay, on weights and not biases |
 | `LOG_TARGET` | 0 | 0 or 1; fit a non-negative attribute on `log1p` and read it back with `expm1` (skewed counts and amounts) |
+| `TREES` | 2000 | 1 to 100000 (`gbt`, `auto`); an upper bound, the validation fold stops it sooner |
+| `LEAVES` | 31 | 2 to 1024 (`gbt`, `auto`); leaves per tree |
+| `HOPS` | 1 | 1 or 2; how far from the entity the features reach, see below |
+| `REFIT` | 0 | 0 or 1; after validation has chosen how long to train, fit again on the training and validation rows together. The validation metric reported is the first fit's |
+| `ENSEMBLE` | 1 | 1 to 32 (`auto`); fit this many networks from different seeds and average them. The trees stay single |
+| `LADDER` | 0 | 0 or 1 (`auto`, regression targets); also answer a count as a ladder of yes/no questions ("at least 1?", "at least 2?") and keep that answer when validation prefers it. Applies when the training labels take at most 16 distinct values. Several times slower to train |
+
+With `gbt` and `auto`, `LR` defaults to 0.05 and `L2` to 1, and they mean the
+trees' step size and leaf penalty.
+
+### Choosing a learner
+
+`mlp` is a small network on the feature vector. `gbt` grows gradient-boosted
+trees on the same vector: a classifier on the logistic loss, a regression on the
+absolute error (each leaf is the median of its rows, which is what MAE rewards).
+Trees usually win on skewed regression targets and on wide tables of unrelated
+columns; the network usually ranks better on small data. `auto` fits both and
+lets the validation fold pick the mixture of their answers, from all network to
+all trees in five steps, so it costs the two fits and is not worse on validation
+than either alone.
+
+### A panel: one question, asked of the same things at many dates
+
+```sql
+-- labels(customer_id, asked_at, churned): one row per customer per date
+TRAIN MODEL churn PREDICT labels.churned FOR labels AT asked_at HORIZON 90 DAYS
+  OPTIONS (arch = 'auto', hops = 2);
+```
+
+A row of `labels` points at a customer, so it reads that customer's history up
+to `asked_at`. Three things make such a model much stronger, and all three come
+from the statement above.
+
+**`HORIZON` on a column** says how long after `AT` the value becomes known. With
+it a row also reads the earlier answers: the same customer's previous labels
+(the newest three, their mean, how old the newest is), and the labels of rows
+that share a text value with it (other customers in the same city). Only labels
+whose window had closed by the row's own date are read, so a row never sees its
+own label or a later one. Without `HORIZON` nothing says when a label matures,
+and none of this is built.
+
+**`HOPS = 2`** reaches one table further in each direction. The table a row
+points at lends it its columns (the customer's plan and region describe the
+label row). In the history, each child row lends the columns of the *other*
+table it points at: a visit points at an ad, so the visitor's history carries
+the average price and the category mix of the ads they looked at. Short text
+columns of those tables (32 distinct values or fewer) are read as shares: "how
+many of this user's replies were 'yes'".
+
+**Dates past the end of the data.** History is measured back from the row's
+date, or from the last instant any table knows about when the date is later.
+A question dated next year about a database that stops today is answered from
+today's history, not from a year of silence.
 
 ### OPTIMIZE without a model
 
@@ -372,6 +432,158 @@ received. The bound relaxes the sequencing (every task at its cheapest
 possible setup) and is a true upper limit; `value = bound` means the plan is
 proven best.
 
+### `SAMPLE`: choices that depend on each other
+
+`OPTIMIZE` scores each row by itself. Some problems are not like that: whether a
+pair belongs in the answer depends on which other pairs are in it. `SAMPLE`
+picks a set of pairs for those. It takes no model: you give it tables of
+numbers, and it returns the pairs that go best together.
+
+[`examples/sample_demo.sql`](../examples/sample_demo.sql) runs everything in
+this section.
+
+#### The smallest example
+
+Four scraps of a torn note. Each row is a guess that two scraps were torn from
+each other, with a weight saying how good the guess looks by itself.
+
+```sql
+CREATE TABLE pairs(scrap INT, other INT, weight DOUBLE);
+INSERT INTO pairs VALUES (1, 2, 1.5), (3, 4, 1.0), (1, 3, 2.0), (2, 4, 1.0);
+
+SAMPLE pairs MATCH scrap WITH other MAXIMIZE SUM(weight);
+```
+
+| scrap | other | weight | objective |
+|---|---|---|---|
+| 1 | 3 | 2.0 | 3.0 |
+| 2 | 4 | 1.0 | 3.0 |
+
+A scrap is joined to at most one other, so the choice is between 1-3 with 2-4
+(3.0 in total) and 1-2 with 3-4 (2.5). The first wins.
+
+#### The clauses
+
+| clause | required | what it says |
+|---|---|---|
+| `SAMPLE pairs` | yes | The table of candidates: one row per pair of things that might belong together. |
+| `MATCH a WITH b` | yes | The two columns naming the things. A thing ends up in at most one chosen pair, on either side. |
+| `MAXIMIZE SUM(weight)` | yes | The column holding each pair's weight. |
+| `TOGETHER groups (g, a, b) SCORE s` | no | Sets of pairs that score together. |
+| `APART points (p, a, b) SCORE s` | no | Places where two unrelated pairs must not meet. |
+| `OPTIONS (...)` | no | How long to search, and whether to return a trace. |
+
+**The candidates.** List each pair once, in either order: `(1, 3)` and `(3, 1)`
+are the same pair, and giving both is an error. Things can be any type; two
+values are the same thing when they print the same. A row with a NULL in either
+column is skipped. Every weight has to be a finite number.
+
+**The weight** is the evidence for one pair by itself, as a log: adding weights
+multiplies plausibilities. Zero means "no opinion". A pair with a negative
+weight is only chosen when a group pays for it.
+
+**`TOGETHER`** adds evidence about sets of pairs. Each row of its table puts one
+pair in one group, and all rows of a group carry the same score. When every
+pair of a group is chosen, the score is added once: positive for pairs that
+confirm each other, negative for pairs that cannot both hold.
+
+```sql
+CREATE TABLE confirmations(confirmation VARCHAR, scrap INT, other INT, score DOUBLE);
+INSERT INTO confirmations VALUES ('lines', 1, 2, 5), ('lines', 3, 4, 5);
+
+SAMPLE pairs MATCH scrap WITH other MAXIMIZE SUM(weight)
+  TOGETHER confirmations (confirmation, scrap, other) SCORE score;
+```
+
+| scrap | other | weight | objective |
+|---|---|---|---|
+| 1 | 2 | 1.5 | 7.5 |
+| 3 | 4 | 1.0 | 7.5 |
+
+The group turns the answer over: 1.5 + 1.0 + 5 beats 3.0. A group that names a
+pair missing from the candidates can never be complete, and is ignored.
+
+**`APART`** says which pairs must not be chosen together, by naming where they
+meet. Each row says one pair touches one point, and all rows of a point carry
+the same score, normally negative. Every two chosen pairs at the same point get
+that score, unless a `TOGETHER` group contains both, which means they belong
+together there.
+
+```sql
+CREATE TABLE spots(spot VARCHAR, scrap INT, other INT, score DOUBLE);
+INSERT INTO spots VALUES ('middle', 1, 3, -4), ('middle', 2, 4, -4);
+
+SAMPLE pairs MATCH scrap WITH other MAXIMIZE SUM(weight)
+  APART spots (spot, scrap, other) SCORE score;
+```
+
+| scrap | other | weight | objective |
+|---|---|---|---|
+| 1 | 2 | 1.5 | 2.5 |
+| 3 | 4 | 1.0 | 2.5 |
+
+Choosing 1-3 with 2-4 would now total 3.0 - 4 = -1.0. You could say the same
+with a `TOGETHER` group of two and a negative score for every two pairs that
+clash, but that table grows with the square of the pairs at a point; `APART`
+takes one row per pair. A row naming a pair missing from the candidates is
+ignored.
+
+**The objective** is what `SAMPLE` maximizes: the weights of the chosen pairs,
+plus the score of every complete group, plus the score of a point for every two
+unjoined pairs chosen there.
+
+#### Options
+
+| option | default | meaning |
+|---|---|---|
+| `chains` | 8 | Independent searches, each starting from nothing. The best one is returned. 1 to 1024. |
+| `sweeps` | 100 | How many times each chain goes over every thing. 1 to 100000. |
+| `seed` | 1 | The random stream. The same seed gives the same result. |
+| `trace` | 0 | `1` returns the moves of the winning chain in place of its result. |
+
+More chains and more sweeps make a good result more likely and take
+proportionally longer. Chains run side by side, one per core; the result does
+not depend on how many cores there are.
+
+#### What comes back
+
+One row per chosen pair:
+
+| column | meaning |
+|---|---|
+| the two `MATCH` columns | the pair, as it was written in the candidates table |
+| `weight` | the pair's own weight |
+| `objective` | the total for the whole result, the same on every row |
+
+Like every statement, it also runs through `pql_exec('SAMPLE ...')`, which is
+how you join the chosen pairs to other tables.
+
+With `trace = 1` the rows are instead what the winning chain did, in order:
+
+| column | meaning |
+|---|---|
+| `step` | 1, 2, 3, ... in the order the moves were made |
+| `sweep` | which sweep the move was part of |
+| the two `MATCH` columns | the pair |
+| `chosen` | true when the pair was chosen, false when it was let go |
+| `objective` | the total after the draw this move belongs to |
+
+One draw can make several moves, because choosing a pair first lets go of the
+pairs its two things were in; those moves share one `objective`. Played back
+from an empty set, the moves end in exactly the pairs the statement returns
+without `trace`.
+
+#### How it searches
+
+`SAMPLE` is a Gibbs sampler with a falling temperature. It keeps one set of
+chosen pairs and redraws it one thing at a time: every pair the thing could be
+in, and no pair, weighed given all the other pairs as they stand. A second
+move completes a whole group at once. Early sweeps are hot and try unlikely
+pairs; late sweeps are cold and keep what scores best.
+
+The result is a good set of pairs, not a proven best one. If two runs with
+different seeds disagree, raise `sweeps` or `chains`.
+
 ### Result columns
 
 | column | meaning |
@@ -383,8 +595,6 @@ proven best.
 | `positives` | explains a NULL metric (AUROC is undefined on one class) |
 | `censored` | examples dropped because their label window ran past the data |
 | `no_anchor` | examples dropped for a NULL anchor |
-
----
 
 ---
 
@@ -422,6 +632,12 @@ history needs outcomes for the actions that were not taken, which takes
 off-policy evaluation or an experiment. Its solver is exact for whole-number
 limits it can tabulate and for small problems; otherwise it reports the bound
 alongside the plan rather than claiming the plan is the best.
+
+**`SAMPLE`** searches; it does not prove. It returns no bound, so there is no
+way to tell from the result how far it is from the best one. It holds its
+tables in memory, and its evidence has to be numbers already: it reads no model
+and builds no features. Only pairs can be matched: a thing joins one other
+thing, not a set of them.
 
 **Reproducibility is per build.** The same statement on the same data gives the
 same model every time within one binary, which is tested. It is not bit-identical

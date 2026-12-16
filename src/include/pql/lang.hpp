@@ -482,7 +482,7 @@ struct Interval {
 
 // The learning algorithms, by the name ARCH takes; each is one header behind
 // the Learner interface, and MakeLearner picks it.
-static const char *const kArchNames[] = {"MLP", "SAGE"};
+static const char *const kArchNames[] = {"MLP", "SAGE", "GBT", "AUTO"};
 inline bool IsKnownArch(const std::string &upper) {
 	for (const char *a : kArchNames) {
 		if (upper == a) {
@@ -516,18 +516,24 @@ struct Options {
 
 	// A silently ignored option reads as "my setting had no effect", which is the
 	// most common way to waste an afternoon.
+	// Every option TRAIN takes. One list, so the check and the error message
+	// that names the options cannot disagree.
+	static const std::vector<std::string> &Names() {
+		static const std::vector<std::string> names = {
+		    "EPOCHS", "HIDDEN",     "LR",    "BATCH",  "SEED", "MEAN_COLS", "ARCH",     "LAYERS", "MAX_CATEGORIES",
+		    "L2",     "LOG_TARGET", "TREES", "LEAVES", "HOPS", "REFIT",     "ENSEMBLE", "LADDER"};
+		return names;
+	}
 	static bool Known(const std::string &k) {
-		static const char *ok[] = {"EPOCHS", "HIDDEN",         "LR", "BATCH",      "SEED", "MEAN_COLS", "ARCH",
-		                           "LAYERS", "MAX_CATEGORIES", "L2", "LOG_TARGET", nullptr};
-		for (int i = 0; ok[i]; i++) {
-			if (k == ok[i]) {
-				return true;
-			}
-		}
-		return false;
+		const auto &names = Names();
+		return std::find(names.begin(), names.end(), k) != names.end();
 	}
 	static std::string KnownList() {
-		return "EPOCHS, HIDDEN, LR, BATCH, SEED, MEAN_COLS, ARCH, LAYERS, MAX_CATEGORIES, L2, LOG_TARGET";
+		std::string list;
+		for (const std::string &name : Names()) {
+			list += (list.empty() ? "" : ", ") + name;
+		}
+		return list;
 	}
 
 	double Num(const std::string &k, double dflt) const {
@@ -819,7 +825,24 @@ struct OptimizeSpec {
 	}
 };
 
-enum class StmtKind : uint8_t { TRAIN, PREDICT, BACKTEST, EXPLAIN, DROP_MODEL, SHOW_MODELS, OPTIMIZE };
+// SAMPLE <pairs> MATCH <a> WITH <b> MAXIMIZE SUM(<weight>)
+//   [TOGETHER <groups> (<group>, <a>, <b>) SCORE <score>] [APART <points> (<point>, <a>, <b>) SCORE <score>]
+//   [OPTIONS (chains = .., sweeps = .., seed = .., trace = 0|1)]
+// The table it samples over is the statement's entity_table.
+struct SampleSpec {
+	std::string a, b;   // MATCH a WITH b: the two columns naming the things a row pairs
+	std::string weight; // MAXIMIZE SUM(weight): how plausible the pair is by itself, as a log-weight
+	// TOGETHER: pairs that mean something as a set. A group's score is added when
+	// every one of its pairs is chosen.
+	std::string groups, group, group_a, group_b, score;
+	// APART: places where pairs meet. Two chosen pairs at one point that no
+	// TOGETHER group joins get the point's score.
+	std::string points, point, point_a, point_b, point_score;
+	int64_t chains = 8, sweeps = 100, seed = 1;
+	bool trace = false; // return the winning chain's moves instead of its matching
+};
+
+enum class StmtKind : uint8_t { TRAIN, PREDICT, BACKTEST, EXPLAIN, DROP_MODEL, SHOW_MODELS, OPTIMIZE, SAMPLE };
 
 // Everything a statement holds that copies itself.
 //
@@ -862,6 +885,7 @@ struct StatementData {
 	Literal backtest_from, backtest_to;
 	bool has_from = false, has_to = false;
 	OptimizeSpec optimize; // OPTIMIZE only; deep-copies itself
+	SampleSpec sample;     // SAMPLE only
 };
 
 struct Statement : StatementData {
@@ -898,6 +922,21 @@ struct Statement : StatementData {
 		}
 		if (kind == StmtKind::EXPLAIN) {
 			return "EXPLAIN MODEL " + QuoteIdent(model);
+		}
+		if (kind == StmtKind::SAMPLE) {
+			const SampleSpec &m = sample;
+			s = "SAMPLE " + QuoteIdent(entity_table) + " MATCH " + QuoteIdent(m.a) + " WITH " + QuoteIdent(m.b) +
+			    " MAXIMIZE SUM(" + QuoteIdent(m.weight) + ")";
+			if (!m.groups.empty()) {
+				s += " TOGETHER " + QuoteIdent(m.groups) + " (" + QuoteIdent(m.group) + ", " + QuoteIdent(m.group_a) +
+				     ", " + QuoteIdent(m.group_b) + ") SCORE " + QuoteIdent(m.score);
+			}
+			if (!m.points.empty()) {
+				s += " APART " + QuoteIdent(m.points) + " (" + QuoteIdent(m.point) + ", " + QuoteIdent(m.point_a) +
+				     ", " + QuoteIdent(m.point_b) + ") SCORE " + QuoteIdent(m.point_score);
+			}
+			return s + " OPTIONS (chains = " + std::to_string(m.chains) + ", sweeps = " + std::to_string(m.sweeps) +
+			       ", seed = " + std::to_string(m.seed) + (m.trace ? ", trace = 1" : "") + ")";
 		}
 		if (kind == StmtKind::OPTIMIZE) {
 			const OptimizeSpec &o = optimize;
@@ -993,6 +1032,12 @@ public:
 	// cheap and non-throwing: a plain SELECT must fall through untouched.
 	static bool Looks(const std::string &src) {
 		auto t = Tokenize(src);
+		// SAMPLE is read in place rather than reserved, so it is checked before
+		// the keyword test: a column called sample stays a column.
+		if (t.size() > 1 && t[0].kind == Tok::IDENT && t[0].upper == "SAMPLE" &&
+		    (t[1].kind == Tok::IDENT || t[1].kind == Tok::KEYWORD)) {
+			return true;
+		}
 		if (t.empty() || t[0].kind != Tok::KEYWORD) {
 			return false;
 		}
@@ -1037,6 +1082,10 @@ public:
 		}
 		if (AcceptKw("OPTIMIZE")) {
 			return ParseOptimize(false);
+		}
+		if (Peek().kind == Tok::IDENT && Peek().upper == "SAMPLE") {
+			Next();
+			return ParseSample();
 		}
 		if (AcceptKw("EXPLAIN")) {
 			if (AcceptKw("OPTIMIZE")) {
@@ -1252,7 +1301,7 @@ private:
 		if (st.options.Has("ARCH")) {
 			const std::string a = ToUpper(st.options.Str("ARCH", "mlp"));
 			if (!IsKnownArch(a)) {
-				throw ParseError("ARCH must be 'mlp' or 'sage'", 0);
+				throw ParseError("ARCH must be 'mlp', 'sage', 'gbt' or 'auto'", 0);
 			}
 		}
 		static const Bound bounds[] = {{"EPOCHS", 1, 100000},
@@ -1264,6 +1313,12 @@ private:
 		                               {"MAX_CATEGORIES", 0, 4096},
 		                               {"L2", 0.0, 1.0},
 		                               {"LOG_TARGET", 0, 1},
+		                               {"TREES", 1, 100000},
+		                               {"LEAVES", 2, 1024},
+		                               {"HOPS", 1, 2},
+		                               {"REFIT", 0, 1},
+		                               {"ENSEMBLE", 1, 32},
+		                               {"LADDER", 0, 1},
 		                               {nullptr, 0, 0}};
 		for (int i = 0; bounds[i].key; i++) {
 			if (!st.options.Has(bounds[i].key)) {
@@ -1318,8 +1373,12 @@ private:
 			                 "taken at or before it and the label strictly after it",
 			                 0);
 		}
-		if (!forecast && st.horizon.present) {
-			throw ParseError("HORIZON is meaningless when predicting an attribute; drop it, or "
+		// On a column, HORIZON says how long after the anchor its value becomes
+		// known, which is what lets a row read the earlier answers for the same
+		// parent. With no anchor there is no "after".
+		if (!forecast && st.horizon.present && st.anchor.name.empty()) {
+			throw ParseError("HORIZON is meaningless when predicting an attribute with no AT: on a column it "
+			                 "says how long after AT the value becomes known. Add AT <column>, drop it, or "
 			                 "predict an aggregate such as COUNT(<table>)",
 			                 0);
 		}
@@ -1471,6 +1530,129 @@ private:
 	//   MAXIMIZE | MINIMIZE <aggregate>
 	//   [SUBJECT TO <aggregate> (<= | >=) <number> [AND ...]]
 	//   USING MODEL <name>
+	// SAMPLE draws a matching. Its words (MATCH, WITH, TOGETHER, SCORE) are read
+	// in place, as ASSIGN's are, so none of them stops being a usable column name.
+	Statement ParseSample() {
+		Statement st;
+		st.kind = StmtKind::SAMPLE;
+		SampleSpec &m = st.sample;
+		st.entity_table = ExpectIdent("table of candidate pairs");
+		bool seen_match = false, seen_goal = false, seen_together = false, seen_apart = false, seen_options = false;
+		while (Peek().kind != Tok::END && !(Peek().kind == Tok::PUNCT && Peek().text == ";")) {
+			if (PeekWord("MATCH")) {
+				Once(seen_match, "MATCH");
+				Next();
+				m.a = ExpectIdent("the first column of the pair");
+				if (!AcceptWord("WITH")) {
+					throw ParseError("MATCH names the two columns a row pairs: MATCH " + m.a + " WITH <column>",
+					                 Peek().pos);
+				}
+				m.b = ExpectIdent("the second column of the pair");
+				if (ToUpper(m.a) == ToUpper(m.b)) {
+					throw ParseError("MATCH pairs two different columns", Peek().pos);
+				}
+			} else if (PeekKw("MAXIMIZE")) {
+				Once(seen_goal, "MAXIMIZE");
+				Next();
+				ExpectKw("SUM");
+				ExpectPunct("(");
+				m.weight = ExpectIdent("the weight column");
+				if (!PeekPunct(")")) {
+					throw ParseError("SAMPLE takes one weight column: MAXIMIZE SUM(" + m.weight +
+					                     "). Compute anything longer in a view",
+					                 Peek().pos);
+				}
+				Next();
+			} else if (PeekKw("MINIMIZE")) {
+				throw ParseError("SAMPLE maximizes; negate the weight to minimize", Peek().pos);
+			} else if (PeekWord("TOGETHER")) {
+				Once(seen_together, "TOGETHER");
+				Next();
+				m.groups = ExpectIdent("table of groups");
+				ExpectPunct("(");
+				m.group = ExpectIdent("the group column");
+				ExpectPunct(",");
+				m.group_a = ExpectIdent("the first column of the pair");
+				ExpectPunct(",");
+				m.group_b = ExpectIdent("the second column of the pair");
+				ExpectPunct(")");
+				if (!AcceptWord("SCORE")) {
+					throw ParseError("TOGETHER says what a complete group is worth: TOGETHER " + m.groups + " (" +
+					                     m.group + ", " + m.group_a + ", " + m.group_b + ") SCORE <column>",
+					                 Peek().pos);
+				}
+				m.score = ExpectIdent("the score column");
+			} else if (PeekWord("APART")) {
+				Once(seen_apart, "APART");
+				Next();
+				m.points = ExpectIdent("table of points");
+				ExpectPunct("(");
+				m.point = ExpectIdent("the point column");
+				ExpectPunct(",");
+				m.point_a = ExpectIdent("the first column of the pair");
+				ExpectPunct(",");
+				m.point_b = ExpectIdent("the second column of the pair");
+				ExpectPunct(")");
+				if (!AcceptWord("SCORE")) {
+					throw ParseError("APART says what two unrelated pairs at one point cost: APART " + m.points + " (" +
+					                     m.point + ", " + m.point_a + ", " + m.point_b + ") SCORE <column>",
+					                 Peek().pos);
+				}
+				m.point_score = ExpectIdent("the score column");
+			} else if (PeekKw("OPTIONS")) {
+				Once(seen_options, "OPTIONS");
+				Next();
+				ExpectPunct("(");
+				while (true) {
+					const Token name = Peek();
+					const std::string key = ToUpper(ExpectIdent("option name"));
+					ExpectPunct("=");
+					const Token &v = Peek();
+					if (v.kind != Tok::NUMBER || v.number != std::floor(v.number) || v.number < 0) {
+						throw ParseError("option " + name.text + " takes a whole number", v.pos);
+					}
+					const double x = Next().number;
+					if (key == "CHAINS") {
+						if (x < 1 || x > 1024) {
+							throw ParseError("chains must be between 1 and 1024", name.pos);
+						}
+						m.chains = (int64_t)x;
+					} else if (key == "SWEEPS") {
+						if (x < 1 || x > 100000) {
+							throw ParseError("sweeps must be between 1 and 100000", name.pos);
+						}
+						m.sweeps = (int64_t)x;
+					} else if (key == "SEED") {
+						m.seed = (int64_t)x;
+					} else if (key == "TRACE") {
+						if (x > 1) {
+							throw ParseError("trace is 0 or 1", name.pos);
+						}
+						m.trace = x == 1;
+					} else {
+						throw ParseError("unknown SAMPLE option '" + name.text +
+						                     "'; it takes chains, sweeps, seed and trace",
+						                 name.pos);
+					}
+					if (!AcceptPunct(",")) {
+						break;
+					}
+				}
+				ExpectPunct(")");
+			} else {
+				throw ParseError("unexpected token '" + Peek().text + "' in SAMPLE statement", Peek().pos);
+			}
+		}
+		EndOfStatement("SAMPLE");
+		if (!seen_match) {
+			throw ParseError("SAMPLE needs to know what a row pairs: MATCH <column> WITH <column>", 0);
+		}
+		if (!seen_goal) {
+			throw ParseError("SAMPLE needs a weight for each pair: MAXIMIZE SUM(<column>)", 0);
+		}
+		return st;
+	}
+
 	Statement ParseOptimize(bool explain) {
 		Statement st;
 		st.kind = StmtKind::OPTIMIZE;

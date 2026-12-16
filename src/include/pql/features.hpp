@@ -45,9 +45,38 @@ inline std::vector<uint32_t> ViaRows(const Database &db, const Frame &entity, co
 	                         "' used by this model is not available");
 }
 
+// The last instant any dated table in the database knows about.
+//
+// History is measured back from the anchor: "how many in the last 30 days", "how
+// long since the last one". When the anchor lies past the end of the data (a
+// forecast asked for next year from a database that stops today), every window
+// is empty and every recency is the size of the gap, which says "this entity went
+// quiet" about entities that did nothing of the kind: the data stopped, they did
+// not. No training row ever looks like that, so the model extrapolates. Windows
+// and recencies are therefore measured from the anchor or from this instant,
+// whichever is earlier.
+//
+// The entity table is left out: its rows are the questions being asked, and a
+// question dated next year says nothing about how far the history reaches.
+inline double DataEnd(const Database &db, const std::string &entity) {
+	double end = -std::numeric_limits<double>::infinity();
+	for (const Link &lk : db.links) {
+		if (!lk.dated || ToUpper(lk.child_table) == ToUpper(entity)) {
+			continue;
+		}
+		for (const double t : lk.ctime) {
+			if (std::isfinite(t) && t > end) {
+				end = t;
+			}
+		}
+	}
+	return std::isfinite(end) ? end : std::numeric_limits<double>::infinity();
+}
+
 // Which raw columns feed the model, fixed at training time and replayed at
 // prediction time so the two vectors always line up.
 struct FeatureSpec {
+	double data_end = std::numeric_limits<double>::infinity(); // see DataEnd; refreshed by Rebind
 	struct SelfCol {
 		int index = -1;
 		std::string name;
@@ -124,10 +153,192 @@ struct FeatureSpec {
 		std::vector<int> mean_cols; // child numeric columns averaged in-window
 		std::vector<std::string> mean_names;
 		std::vector<double> mean_mu, mean_sd;
+		// Two further kinds of value are averaged the same way (HOPS = 2), each
+		// described by the entries below, parallel to mean_cols.
+		//
+		// A text column, one entry per kept value: the share of the window's rows
+		// that carry it ("how many of this user's replies were 'yes'").
+		//
+		// A column of another table the child points at: a row of visits points at
+		// the ad that was visited, and the ad's price belongs in the visitor's
+		// history as much as anything on the visit row does. This is the second hop
+		// a graph network takes, read as a column instead of learned as a message:
+		// the window mean of what the neighbours look like.
+		std::vector<std::string> mean_hop_table, mean_hop_key; // empty: the child's own column
+		std::vector<std::string> mean_cat;                     // non-empty: the share of rows with this value
+		std::vector<uint32_t> mean_code;                       // resolved by Rebind
+		std::vector<int> mean_hop;                             // index into hops, or -1
+		struct Hop {
+			std::string table, key;
+			std::vector<uint32_t> rows; // child row -> row of `table`, UINT32_MAX for none
+		};
+		std::vector<Hop> hops;
+
+		// The one way to add an entry: the vectors above are parallel and must stay
+		// the same length, which a push_back on one of them would break.
+		void Add(int col, const std::string &name, double mu, double sd, const std::string &hop_table = "",
+		         const std::string &hop_key = "", const std::string &cat = "") {
+			mean_cols.push_back(col);
+			mean_names.push_back(name);
+			mean_mu.push_back(mu);
+			mean_sd.push_back(sd);
+			mean_hop_table.push_back(hop_table);
+			mean_hop_key.push_back(hop_key);
+			mean_cat.push_back(cat);
+			mean_code.push_back(0);
+			mean_hop.push_back(-1);
+		}
+		// What an entry is called in EXPLAIN.
+		std::string Label(size_t m) const {
+			std::string n = mean_hop_table[m].empty() ? mean_names[m] : mean_hop_table[m] + "." + mean_names[m];
+			return mean_cat[m].empty() ? n + ": mean" : n + " = " + mean_cat[m] + ": share";
+		}
+		// Resolve every entry against the frames of this statement.
+		void Resolve(const Database &db, const Frame &child) {
+			hops.clear();
+			for (size_t m = 0; m < mean_names.size(); m++) {
+				const Frame *src = &child;
+				mean_hop[m] = -1;
+				if (!mean_hop_table[m].empty()) {
+					int h = -1;
+					for (size_t i = 0; i < hops.size(); i++) {
+						if (hops[i].table == mean_hop_table[m] && hops[i].key == mean_hop_key[m]) {
+							h = (int)i;
+						}
+					}
+					if (h < 0) {
+						Hop hop;
+						hop.table = mean_hop_table[m];
+						hop.key = mean_hop_key[m];
+						hop.rows = ViaRows(db, child, hop.table, hop.key);
+						hops.push_back(std::move(hop));
+						h = (int)hops.size() - 1;
+					}
+					mean_hop[m] = h;
+					src = &db.At(mean_hop_table[m]);
+				}
+				const int c = src->Find(mean_names[m]);
+				if (c < 0) {
+					throw std::runtime_error("pql: column '" + src->name + "." + mean_names[m] +
+					                         "' used by this model is missing");
+				}
+				mean_cols[m] = c;
+				if (!mean_cat[m].empty()) {
+					if (src->columns[(size_t)c].type != ColType::CATEGORY) {
+						throw std::runtime_error("pql: column '" + src->name + "." + mean_names[m] +
+						                         "' was text when this model was trained and is not any more");
+					}
+					mean_code[m] = src->columns[(size_t)c].dict.Lookup(mean_cat[m]);
+				}
+			}
+		}
 	};
 	std::vector<SelfCol> self_cols;
 	std::vector<CatCol> cat_cols;
 	std::vector<LinkAgg> link_aggs;
+	// What the same question answered earlier, for the same parent.
+	//
+	// A panel asks one question about one customer at many dates, and the answers
+	// to the earlier askings are the best single predictor of the next: a site
+	// that succeeded last year, a user who came back the last three weeks. They
+	// are in the label column of the entity's own rows, and the only thing that
+	// keeps them from being a leak is when each became known. A label describes
+	// (anchor, anchor + HORIZON], so it is known once that window has closed, and
+	// a row may read exactly the labels whose window closed by its own instant
+	// (the anchor, or the end of the data when that is earlier). Its own label
+	// and every later one are out of reach by construction.
+	//
+	// This is why HORIZON has to be declared for a model to get these: without it
+	// nothing says how long an answer takes to mature.
+	struct LabelLag {
+		std::string via_table, via_key; // the parent whose earlier rows are read
+		// Or, instead of a parent, a text column of the entity: the earlier answers
+		// for every row sharing its value ("sites in the same city"). This is what a
+		// high-cardinality column is worth. Its frequency says how common a city
+		// is; this says how sites there have done, from labels that had matured.
+		std::string cat_name;
+		std::string label_name, anchor_name;
+		bool Grouped() const {
+			return !cat_name.empty();
+		}
+		int Slots() const {
+			return Grouped() ? 5 : 13;
+		}
+		std::string Title() const {
+			return Grouped() ? "earlier " + label_name + " where " + cat_name + " is the same"
+			                 : "earlier " + label_name + " for the same " + via_table;
+		}
+		double horizon = 0; // microseconds
+		double mu = 0, sd = 1;
+		// Rebuilt by Bind: entity row -> parent row, then per parent the labelled
+		// rows in time order with a running sum.
+		std::vector<uint32_t> via;
+		std::vector<uint32_t> off;
+		std::vector<double> t;
+		std::vector<float> y;
+		std::vector<double> psum; // at off[p] + p + i: the sum of the first i labels of parent p, i = 0 .. its count
+
+		void Bind(const Database &db, const Frame &entity) {
+			size_t nparents = 0;
+			if (Grouped()) {
+				const Column &gc = entity.At(cat_name);
+				if (gc.type != ColType::CATEGORY) {
+					throw std::runtime_error("pql: column '" + cat_name +
+					                         "' was text when this model was trained and is not any more");
+				}
+				nparents = gc.dict.values.size() + 1;
+				via.assign(entity.nrows, UINT32_MAX);
+				for (size_t r = 0; r < entity.nrows; r++) {
+					if (gc.valid[r] && gc.code[r] != 0 && (size_t)gc.code[r] < nparents) {
+						via[r] = gc.code[r];
+					}
+				}
+			} else {
+				via = ViaRows(db, entity, via_table, via_key);
+				nparents = db.At(via_table).nrows;
+			}
+			const Column &lc = entity.At(label_name);
+			const Column &ac = entity.At(anchor_name);
+			off.assign(nparents + 1, 0);
+			auto usable = [&](size_t r) {
+				return via[r] != UINT32_MAX && lc.valid[r] && ac.valid[r] && lc.type != ColType::CATEGORY;
+			};
+			for (size_t r = 0; r < entity.nrows; r++) {
+				if (usable(r)) {
+					off[via[r] + 1]++;
+				}
+			}
+			for (size_t p = 0; p < nparents; p++) {
+				off[p + 1] += off[p];
+			}
+			std::vector<uint32_t> rows(off[nparents]), fill(off.begin(), off.end() - 1);
+			for (size_t r = 0; r < entity.nrows; r++) {
+				if (usable(r)) {
+					rows[fill[via[r]]++] = (uint32_t)r;
+				}
+			}
+			t.resize(rows.size());
+			y.resize(rows.size());
+			psum.assign(rows.size() + nparents, 0.0);
+			for (size_t p = 0; p < nparents; p++) {
+				std::stable_sort(rows.begin() + off[p], rows.begin() + off[p + 1],
+				                 [&](uint32_t a, uint32_t b) { return ac.num[a] < ac.num[b]; });
+				double run = 0;
+				for (uint32_t i = off[p]; i < off[p + 1]; i++) {
+					t[i] = ac.num[rows[i]];
+					y[i] = (float)lc.num[rows[i]];
+					psum[i + p] = run; // the sum before this label
+					run += y[i];
+				}
+				psum[off[p + 1] + p] = run; // and through the last one
+			}
+		}
+		// The sum of labels [0, n) of parent p.
+		double Sum(uint32_t p, size_t n) const {
+			return psum[off[p] + p + n];
+		}
+	};
+	std::vector<LabelLag> label_lags;
 	// Where the anchor falls in the week and in the year, as sine and cosine
 	// pairs. The anchor's raw value is deliberately not a feature: it is a
 	// straight line through the training era and a model that leans on it
@@ -142,6 +353,10 @@ struct FeatureSpec {
 	// columns per query, so a filter on a text column changes the frame layout.
 	// Re-resolve by name before any use, and fail loudly if something is gone.
 	void Rebind(const Database &db, const Frame &entity) {
+		data_end = DataEnd(db, entity.name);
+		for (auto &ll : label_lags) {
+			ll.Bind(db, entity);
+		}
 		for (auto &sc : self_cols) {
 			const int i = entity.Find(sc.name);
 			if (i < 0) {
@@ -197,15 +412,7 @@ struct FeatureSpec {
 			if (!la.via_table.empty()) {
 				la.via = ViaRows(db, entity, la.via_table, la.via_key);
 			}
-			const Frame &child = db.At(la.child_table);
-			for (size_t m = 0; m < la.mean_names.size(); m++) {
-				const int c = child.Find(la.mean_names[m]);
-				if (c < 0) {
-					throw std::runtime_error("pql: column '" + la.child_table + "." + la.mean_names[m] +
-					                         "' used by this model is missing");
-				}
-				la.mean_cols[m] = c;
-			}
+			la.Resolve(db, db.At(la.child_table));
 		}
 	}
 
@@ -234,9 +441,29 @@ struct FeatureSpec {
 				out.emplace_back(name + ": count" + suffix, 1);
 				out.emplace_back(name + ": recency" + suffix, 1);
 				out.emplace_back(name + ": spacing" + suffix, 1);
-				for (const auto &mn : la.mean_names) {
-					out.emplace_back(name + "." + mn + ": mean" + suffix, 1);
+				for (size_t m = 0; m < la.mean_names.size(); m++) {
+					out.emplace_back(name + "." + la.Label(m) + suffix, 1);
 				}
+			}
+		}
+		for (const auto &ll : label_lags) {
+			static const char *lname[] = {"none yet",
+			                              "how many",
+			                              "age of the newest",
+			                              "newest",
+			                              "second newest",
+			                              "third newest",
+			                              "mean",
+			                              "mean of the last three",
+			                              "recent average",
+			                              "highest recent",
+			                              "lowest recent",
+			                              "how many in the newest round",
+			                              "mean of the newest round"};
+			static const char *gname[] = {"none yet", "how many", "mean", "how many in the newest round",
+			                              "mean of the newest round"};
+			for (int i = 0; i < ll.Slots(); i++) {
+				out.emplace_back(ll.Title() + ": " + (ll.Grouped() ? gname[i] : lname[i]), 1);
 			}
 		}
 		return out;
@@ -257,6 +484,9 @@ struct FeatureSpec {
 		}
 		for (auto &la : link_aggs) {
 			width += PerLinkWidth(la);
+		}
+		for (const auto &ll : label_lags) {
+			width += ll.Slots();
 		}
 	}
 };
@@ -424,7 +654,14 @@ inline AggCache BuildAggCache(const Database &db, const FeatureSpec &spec) {
 		lc.psum.assign(la.mean_cols.size(), {});
 		lc.pcnt.assign(la.mean_cols.size(), {});
 		for (size_t c = 0; c < la.mean_cols.size(); c++) {
-			const Column &vc = child.columns[(size_t)la.mean_cols[c]];
+			// Where the value lives: on the child row, or on the row of another
+			// table that the child row points at.
+			const int hop = la.mean_hop[c];
+			const uint32_t *hop_rows = hop >= 0 ? la.hops[(size_t)hop].rows.data() : nullptr;
+			const Frame &src = hop >= 0 ? db.At(la.hops[(size_t)hop].table) : child;
+			const Column &vc = src.columns[(size_t)la.mean_cols[c]];
+			const bool is_cat = !la.mean_cat[c].empty();
+			const uint32_t want_code = is_cat ? la.mean_code[c] : 0u;
 			std::vector<float> &ps = lc.psum[c];
 			std::vector<uint32_t> &pc = lc.pcnt[c];
 			ps.assign(total, 0.0f);
@@ -435,11 +672,19 @@ inline AggCache BuildAggCache(const Database &db, const FeatureSpec &spec) {
 				float run = 0.0f;
 				uint32_t cnt = 0;
 				for (uint32_t i = b; i < e; i++) {
-					const uint32_t r = lk.flat[i];
+					uint32_t r = lk.flat[i];
+					if (hop_rows) {
+						r = hop_rows[r];
+						if (r == UINT32_MAX) {
+							ps[base + (i - b) + 1] = run;
+							pc[base + (i - b) + 1] = cnt;
+							continue;
+						}
+					}
 					// Branchless: a null contributes zero and does not advance the
 					// count, so the loop carries no data-dependent branch.
-					const float v = vc.valid[r] ? (float)vc.num[r] : 0.0f;
 					const uint32_t ok = vc.valid[r] ? 1u : 0u;
+					const float v = !ok ? 0.0f : (is_cat ? (vc.code[r] == want_code ? 1.0f : 0.0f) : (float)vc.num[r]);
 					run += v;
 					cnt += ok;
 					ps[base + (i - b) + 1] = run;
@@ -457,6 +702,13 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
                           uint32_t row, double anchor, std::vector<float> &out) {
 	out.assign((size_t)spec.width, 0.0f);
 	size_t k = 0;
+	// Every feature describes the entity at one instant: the anchor, or the end
+	// of the data when the anchor is later (see DataEnd). The phase of the year
+	// moves with it on purpose. Recency and season are learned together ("quiet
+	// for four months, in March" is the off-season, not a lapsed entity), so
+	// measuring one from the end of the data and the other from the anchor
+	// builds rows no training row resembles.
+	const double now = std::min(anchor, spec.data_end);
 	for (const auto &sc : spec.self_cols) {
 		const Column &c = entity.columns[(size_t)sc.index];
 		out[k++] = c.valid[row] ? float((c.num[row] - sc.mean) / sc.sd) : 0.0f;
@@ -464,8 +716,8 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
 	if (spec.anchor_cycles) {
 		// Days since the epoch, which began on a Thursday. Which weekday maps to
 		// which angle does not matter, only that it is the same every time.
-		if (std::isfinite(anchor)) {
-			const double days = std::floor(anchor / kMicrosPerDay);
+		if (std::isfinite(now)) {
+			const double days = std::floor(now / kMicrosPerDay);
 			const double dow = std::fmod(std::fmod(days, 7.0) + 7.0, 7.0);
 			const double doy = std::fmod(std::fmod(days, 365.25) + 365.25, 365.25);
 			const double tw = 6.283185307179586;
@@ -516,14 +768,14 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
 		// we measured on engagement-style tasks.
 		double since = -1.0;
 		if (timed && visible > 0) {
-			since = (anchor - lk.Time(lk.flat[bslice + visible - 1])) / kMicrosPerDay;
+			since = (now - lk.Time(lk.flat[bslice + visible - 1])) / kMicrosPerDay;
 			if (since < 0) {
 				since = 0;
 			}
 		}
 		out[k++] = since < 0 ? 1.0f : 0.0f; // never happened at all
 		for (int w = 0; w < kNumWindows; w++) {
-			const double lo = anchor - kWindowDays[w] * kMicrosPerDay;
+			const double lo = now - kWindowDays[w] * kMicrosPerDay;
 			size_t start = 0;
 			if (timed && w < kNumWindows - 1) {
 				size_t a = 0, b = visible;
@@ -573,6 +825,90 @@ inline void BuildFeatures(const Database &db, const Frame &entity, const Feature
 				out[k++] = m ? float(((double(sum) / double(m)) - mu) / sd) : 0.0f;
 			}
 		}
+	}
+	for (const auto &ll : spec.label_lags) {
+		const uint32_t prow = ll.via[row];
+		size_t n = 0;
+		uint32_t b = 0;
+		if (prow != UINT32_MAX && std::isfinite(now)) {
+			b = ll.off[prow];
+			// Labels whose window had closed by `now`: t + horizon <= now.
+			const double known = now - ll.horizon;
+			size_t lo = 0, hi = ll.off[prow + 1] - b;
+			while (lo < hi) {
+				const size_t mid = (lo + hi) / 2;
+				if (ll.t[b + mid] <= known) {
+					lo = mid + 1;
+				} else {
+					hi = mid;
+				}
+			}
+			n = lo;
+		}
+		if (n == 0) {
+			out[k] = 1.0f;
+			k += (size_t)ll.Slots();
+			continue;
+		}
+		auto z = [&](double v) {
+			return float((v - ll.mu) / ll.sd);
+		};
+		const float *y = &ll.y[b];
+		const double total = ll.Sum(prow, n);
+		// The newest round: the labels that matured together with the latest one.
+		// A panel asks everyone at the same dates, so this is "the last asking".
+		size_t round0 = n;
+		{
+			const double edge = ll.t[b + n - 1] - ll.horizon * 0.5;
+			size_t lo = 0, hi = n;
+			while (lo < hi) {
+				const size_t mid = (lo + hi) / 2;
+				if (ll.t[b + mid] <= edge) {
+					lo = mid + 1;
+				} else {
+					hi = mid;
+				}
+			}
+			round0 = lo;
+		}
+		const double round_n = double(n - round0);
+		const double round_mean = (total - ll.Sum(prow, round0)) / round_n;
+		if (ll.Grouped()) {
+			// A group can be one row or a million, so its means lean on the overall
+			// mean by two rows' worth.
+			out[k + 1] = float(std::log1p(double(n)));
+			out[k + 2] = z((total + 2.0 * ll.mu) / (double(n) + 2.0));
+			out[k + 3] = float(std::log1p(round_n));
+			out[k + 4] = z((round_mean * round_n + 2.0 * ll.mu) / (round_n + 2.0));
+			k += (size_t)ll.Slots();
+			continue;
+		}
+		out[k + 1] = float(std::log1p(double(n)));
+		const double age = (now - (ll.t[b + n - 1] + ll.horizon)) / kMicrosPerDay;
+		out[k + 2] = float(std::log1p(age > 0 ? age : 0.0) * 0.25);
+		out[k + 3] = z(y[n - 1]);
+		out[k + 4] = n >= 2 ? z(y[n - 2]) : 0.0f;
+		out[k + 5] = n >= 3 ? z(y[n - 3]) : 0.0f;
+		out[k + 6] = z(total / double(n));
+		const size_t m3 = std::min<size_t>(n, 3);
+		out[k + 7] = z((total - ll.Sum(prow, n - m3)) / double(m3));
+		// The recent past, weighted towards the newest: each step back counts half.
+		const size_t span = std::min<size_t>(n, 16);
+		double ew = 0, wsum = 0, wt = 1.0, hi_v = y[n - 1], lo_v = y[n - 1];
+		for (size_t i = 0; i < span; i++) {
+			const double v = y[n - 1 - i];
+			ew += wt * v;
+			wsum += wt;
+			wt *= 0.5;
+			hi_v = std::max(hi_v, v);
+			lo_v = std::min(lo_v, v);
+		}
+		out[k + 8] = z(ew / wsum);
+		out[k + 9] = z(hi_v);
+		out[k + 10] = z(lo_v);
+		out[k + 11] = float(std::log1p(round_n));
+		out[k + 12] = z(round_mean);
+		k += (size_t)ll.Slots();
 	}
 }
 
@@ -660,8 +996,11 @@ inline void SplitByAnchor(const Dataset &ds, const Statement &stmt, std::vector<
 	for (size_t i = 0; i < order.size(); i++) {
 		order[i] = i;
 	}
-	std::sort(order.begin(), order.end(),
-	          [&](size_t a, size_t b) { return ds.examples[a].anchor < ds.examples[b].anchor; });
+	// Stable, so rows that share an anchor keep their table order whatever else
+	// is in the table: a fold's order then depends on that fold's rows alone, and
+	// adding or hiding rows of another fold cannot change how this one trains.
+	std::stable_sort(order.begin(), order.end(),
+	                 [&](size_t a, size_t b) { return ds.examples[a].anchor < ds.examples[b].anchor; });
 	if (stmt.split.present) {
 		const double v = stmt.split.validate_from.number, t = stmt.split.test_from.number;
 		for (size_t i : order) {
@@ -716,7 +1055,7 @@ inline int ResolveAnchorColumn(const Frame &entity, const Statement &stmt) {
 // test distribution into training.
 inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const Statement &stmt, int anchor_col,
                                   int target_col, int max_mean_cols, int max_categories = 16,
-                                  double train_cutoff = std::numeric_limits<double>::infinity()) {
+                                  double train_cutoff = std::numeric_limits<double>::infinity(), int hops = 1) {
 	FeatureSpec spec;
 	// Only when the anchor is a real instant. An attribute model with no clock
 	// anywhere has nothing to take a phase of.
@@ -915,10 +1254,117 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 			if (!std::isfinite(mu) || !std::isfinite(sd)) {
 				continue;
 			}
-			la.mean_cols.push_back((int)c);
-			la.mean_names.push_back(cc.name);
-			la.mean_mu.push_back(mu);
-			la.mean_sd.push_back(sd > 1e-9 ? sd : 1.0);
+			la.Add((int)c, cc.name, mu, sd > 1e-9 ? sd : 1.0);
+		}
+		if (hops >= 2) {
+			// Each entry costs a running sum and a running count per child row, so
+			// a table of a hundred million rows gets few and a small one many.
+			const size_t rows = std::max<size_t>(1, child.nrows);
+			const size_t affordable = (size_t)1600000000 / (rows * 8);
+			const size_t budget = std::min<size_t>(96, std::max<size_t>(la.mean_cols.size() + 4, affordable));
+			const size_t kMaxValues = 6, kMaxNumeric = 8;
+			auto id_like = [](const std::string &name) {
+				const std::string up = ToUpper(name);
+				return up == "ID" || (up.size() > 3 && up.compare(up.size() - 3, 3, "_ID") == 0);
+			};
+			// The most common values of a text column, as shares of the rows that have one.
+			auto add_text = [&](const Frame &src, size_t c, const std::string &hop_table, const std::string &hop_key) {
+				const Column &tc = src.columns[c];
+				if (tc.dict.values.size() < 3 || tc.dict.values.size() > 34) {
+					return; // one value says nothing; too many is an identifier or prose
+				}
+				std::vector<uint64_t> counts(tc.dict.values.size(), 0);
+				uint64_t seen = 0;
+				for (size_t r = 0; r < src.nrows; r++) {
+					if (tc.valid[r] && tc.code[r] < counts.size()) {
+						counts[tc.code[r]]++;
+						seen++;
+					}
+				}
+				std::vector<uint32_t> order;
+				for (uint32_t code = 1; code < counts.size(); code++) {
+					if (counts[code] * 200 >= seen && counts[code] > 0) {
+						order.push_back(code);
+					}
+				}
+				std::stable_sort(order.begin(), order.end(),
+				                 [&](uint32_t a, uint32_t b) { return counts[a] > counts[b]; });
+				// Of two values only one is worth carrying: the other is its complement.
+				const size_t keep = std::min(kMaxValues, order.size() == 2 ? (size_t)1 : order.size());
+				for (size_t i = 0; i < keep && la.mean_cols.size() < budget; i++) {
+					la.Add((int)c, tc.name, 0.0, 1.0, hop_table, hop_key, tc.dict.values[order[i]]);
+				}
+			};
+			for (size_t c = 0; c < child.columns.size(); c++) {
+				if ((int)c == lk.child_key_col || child.columns[c].type != ColType::CATEGORY ||
+				    IsExcluded(stmt, entity, lk.child_table, child.columns[c].name)) {
+					continue;
+				}
+				add_text(child, c, "", "");
+			}
+			// The other tables this child points at.
+			const std::string owner = via_table.empty() ? entity.name : via_table;
+			for (const Link &up : db.links) {
+				if (ToUpper(up.child_table) != ToUpper(lk.child_table) || up.child_key_col < 0 ||
+				    ToUpper(up.parent_table) == ToUpper(owner) || ToUpper(up.parent_table) == ToUpper(entity.name) ||
+				    ToUpper(up.parent_table) == ToUpper(lk.child_table)) {
+					continue;
+				}
+				const Frame &far = db.At(up.parent_table);
+				const std::string hop_key = child.columns[(size_t)up.child_key_col].name;
+				size_t numeric = 0;
+				for (size_t c = 0; c < far.columns.size(); c++) {
+					if (numeric >= kMaxNumeric || la.mean_cols.size() >= budget) {
+						break;
+					}
+					const Column &fc = far.columns[c];
+					if (!fc.IsNumeric() || fc.type == ColType::TIMESTAMP || id_like(fc.name) ||
+					    IsExcluded(stmt, entity, far.name, fc.name)) {
+						continue;
+					}
+					bool is_key = false;
+					for (const auto &fk : db.fks) {
+						const bool as_parent = ToUpper(fk.parent_table) == ToUpper(far.name) &&
+						                       ToUpper(fk.parent_column) == ToUpper(fc.name);
+						const bool as_child = ToUpper(fk.child_table) == ToUpper(far.name) &&
+						                      ToUpper(fk.child_column) == ToUpper(fc.name);
+						if (as_parent || as_child) {
+							is_key = true;
+							break;
+						}
+					}
+					if (is_key) {
+						continue;
+					}
+					double sum = 0, sq = 0;
+					uint64_t cnt = 0;
+					for (size_t r = 0; r < far.nrows; r++) {
+						if (fc.valid[r]) {
+							sum += fc.num[r];
+							sq += fc.num[r] * fc.num[r];
+							cnt++;
+						}
+					}
+					if (cnt < 2) {
+						continue;
+					}
+					const double mu = sum / double(cnt);
+					const double var = (sq - double(cnt) * mu * mu) / double(cnt - 1);
+					if (!std::isfinite(mu) || !std::isfinite(var) || var <= 1e-18) {
+						continue;
+					}
+					la.Add((int)c, fc.name, mu, std::sqrt(var), far.name, hop_key);
+					numeric++;
+				}
+				for (size_t c = 0; c < far.columns.size(); c++) {
+					if (far.columns[c].type != ColType::CATEGORY ||
+					    IsExcluded(stmt, entity, far.name, far.columns[c].name)) {
+						continue;
+					}
+					add_text(far, c, far.name, hop_key);
+				}
+			}
+			la.Resolve(db, child);
 		}
 		spec.link_aggs.push_back(la);
 	};
@@ -951,6 +1397,61 @@ inline FeatureSpec FitFeatureSpec(const Database &db, const Frame &entity, const
 			add_link(l, up.parent_table, via_key, &via);
 		}
 	}
+	// Earlier answers to the same question (see LabelLag): for a column read off
+	// the entity's own rows, at an anchor, with a HORIZON saying when it matures.
+	if (stmt.horizon.present && !IsForecast(stmt.target.kind) && anchor_col >= 0 && target_col >= 0 &&
+	    entity.columns[(size_t)target_col].IsNumeric()) {
+		const Column &lc = entity.columns[(size_t)target_col];
+		const Column &ac = entity.columns[(size_t)anchor_col];
+		double sum = 0, sq = 0;
+		uint64_t cnt = 0;
+		for (size_t r = 0; r < entity.nrows; r++) {
+			if (!lc.valid[r] || !ac.valid[r] || (std::isfinite(train_cutoff) && ac.num[r] > train_cutoff)) {
+				continue;
+			}
+			sum += lc.num[r];
+			sq += lc.num[r] * lc.num[r];
+			cnt++;
+		}
+		double mu = 0, sd = 1;
+		if (cnt > 1) {
+			mu = sum / double(cnt);
+			const double var = (sq - double(cnt) * mu * mu) / double(cnt - 1);
+			sd = var > 1e-18 ? std::sqrt(var) : 1.0;
+		}
+		auto add_lag = [&](const std::string &via_table, const std::string &via_key, const std::string &cat) {
+			FeatureSpec::LabelLag ll;
+			ll.via_table = via_table;
+			ll.via_key = via_key;
+			ll.cat_name = cat;
+			ll.label_name = lc.name;
+			ll.anchor_name = ac.name;
+			ll.horizon = double(stmt.horizon.Micros());
+			ll.mu = mu;
+			ll.sd = sd;
+			ll.Bind(db, entity);
+			spec.label_lags.push_back(std::move(ll));
+		};
+		if (std::isfinite(mu) && std::isfinite(sd)) {
+			for (size_t u = 0; u < db.links.size(); u++) {
+				const Link &up = db.links[u];
+				if (ToUpper(up.child_table) != ToUpper(entity.name) ||
+				    ToUpper(up.parent_table) == ToUpper(entity.name) || up.child_key_col < 0) {
+					continue;
+				}
+				add_lag(up.parent_table, entity.columns[(size_t)up.child_key_col].name, "");
+			}
+			for (size_t i = 0; i < entity.columns.size(); i++) {
+				const Column &gc = entity.columns[i];
+				if ((int)i == target_col || (int)i == anchor_col || gc.type != ColType::CATEGORY ||
+				    IsExcluded(stmt, entity, entity.name, gc.name)) {
+					continue;
+				}
+				add_lag("", "", gc.name);
+			}
+		}
+	}
+	spec.data_end = DataEnd(db, entity.name);
 	spec.ComputeWidth();
 	return spec;
 }

@@ -1,0 +1,247 @@
+# name: test/sql/pql_sample.test
+# description: SAMPLE: a matching drawn by a Gibbs sampler, with groups of pairs that score together
+# group: [sql]
+
+require pql
+
+# Four things. By weight alone the best matching is 1-3 with 2-4 (3.0 against 2.0).
+statement ok
+CREATE TABLE pairs(x INT, y INT, w DOUBLE);
+
+statement ok
+INSERT INTO pairs VALUES (1, 2, 1), (3, 4, 1), (1, 3, 2), (2, 4, 1);
+
+query IIRR
+SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w);
+----
+1	3	2.0	3.0
+2	4	1.0	3.0
+
+# A group says 1-2 and 3-4 confirm each other. No single row says so, and it
+# turns the answer over: 1 + 1 + 5 beats 3.
+statement ok
+CREATE TABLE sets(g INT, x INT, y INT, s DOUBLE);
+
+statement ok
+INSERT INTO sets VALUES (1, 1, 2, 5), (1, 3, 4, 5);
+
+query IIRR
+SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w) TOGETHER sets (g, x, y) SCORE s;
+----
+1	2	1.0	7.0
+3	4	1.0	7.0
+
+# A group may name its pairs either way round.
+statement ok
+INSERT INTO sets VALUES (2, 3, 1, -10), (2, 4, 2, -10);
+
+query IIRR
+SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w) TOGETHER sets (g, x, y) SCORE s OPTIONS (chains = 2, sweeps = 40, seed = 3);
+----
+1	2	1.0	7.0
+3	4	1.0	7.0
+
+# The same seed draws the same world; pql_exec returns the same rows.
+query I
+SELECT count(*) FROM pql_exec('SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w) OPTIONS (seed = 11)');
+----
+2
+
+# APART: pairs that meet at a point must belong together. Six things in a ring;
+# by weight the best matching is 1-2, 3-4, 5-6 (3.0).
+statement ok
+CREATE TABLE ring(x INT, y INT, w DOUBLE);
+
+statement ok
+INSERT INTO ring VALUES (1, 2, 1), (3, 4, 1), (5, 6, 1), (2, 3, 0.9), (4, 5, 0.9), (1, 6, 0.9);
+
+query IIRR
+SAMPLE ring MATCH x WITH y MAXIMIZE SUM(w);
+----
+1	2	1.0	3.0
+3	4	1.0	3.0
+5	6	1.0	3.0
+
+# 1-2 and 3-4 meet at point p and no group joins them, so having both costs 5.
+# 2-3 and 4-5 meet at point q, but a group joins them, so they are free to meet.
+statement ok
+CREATE TABLE meets(p VARCHAR, x INT, y INT, s DOUBLE);
+
+statement ok
+INSERT INTO meets VALUES ('p', 1, 2, -5), ('p', 3, 4, -5), ('q', 2, 3, -5), ('q', 4, 5, -5);
+
+statement ok
+CREATE TABLE joins(g INT, x INT, y INT, s DOUBLE);
+
+statement ok
+INSERT INTO joins VALUES (1, 2, 3, 0), (1, 4, 5, 0);
+
+query IIRR
+SAMPLE ring MATCH x WITH y MAXIMIZE SUM(w) TOGETHER joins (g, x, y) SCORE s APART meets (p, x, y) SCORE s;
+----
+2	3	0.9	2.7
+4	5	0.9	2.7
+1	6	0.9	2.7
+
+# Without the group that joins them, 2-3 and 4-5 clash at q as well. The best
+# left is two of the heavier pairs that do not meet; more than one world ties.
+query IR
+SELECT count(*), max(objective) FROM pql_exec('SAMPLE ring MATCH x WITH y MAXIMIZE SUM(w) APART meets (p, x, y) SCORE s');
+----
+2	2.0
+
+# A point may name a pair either way round, and a pair that is not a candidate.
+statement ok
+INSERT INTO meets VALUES ('p', 9, 8, -5);
+
+query I
+SELECT count(*) FROM pql_exec('SAMPLE ring MATCH x WITH y MAXIMIZE SUM(w) APART meets (p, x, y) SCORE s');
+----
+2
+
+statement error
+SAMPLE ring MATCH x WITH y MAXIMIZE SUM(w) APART meets (p, x, y);
+----
+APART says what two unrelated pairs at one point cost
+
+statement ok
+INSERT INTO meets VALUES ('q', 1, 6, -7);
+
+statement error
+SAMPLE ring MATCH x WITH y MAXIMIZE SUM(w) APART meets (p, x, y) SCORE s;
+----
+two different scores
+
+# A pair nobody wants stays out: a negative weight is worse than no pair.
+statement ok
+CREATE TABLE lonely(x VARCHAR, y VARCHAR, w DOUBLE);
+
+statement ok
+INSERT INTO lonely VALUES ('a', 'b', 2), ('c', 'd', -1);
+
+query TTRR
+SAMPLE lonely MATCH x WITH y MAXIMIZE SUM(w);
+----
+a	b	2.0	2.0
+
+# A group that names a pair which is not a candidate can never be complete.
+statement ok
+CREATE TABLE ghost(g INT, x VARCHAR, y VARCHAR, s DOUBLE);
+
+statement ok
+INSERT INTO ghost VALUES (1, 'c', 'd', 50), (1, 'a', 'z', 50);
+
+query TTRR
+SAMPLE lonely MATCH x WITH y MAXIMIZE SUM(w) TOGETHER ghost (g, x, y) SCORE s;
+----
+a	b	2.0	2.0
+
+# An empty table has nothing to draw.
+statement ok
+CREATE TABLE none(x INT, y INT, w DOUBLE);
+
+query IIRR
+SAMPLE none MATCH x WITH y MAXIMIZE SUM(w);
+----
+
+# What it refuses, and why.
+statement error
+SAMPLE pairs MATCH x WITH y;
+----
+SAMPLE needs a weight for each pair
+
+statement error
+SAMPLE pairs MAXIMIZE SUM(w);
+----
+SAMPLE needs to know what a row pairs
+
+statement error
+SAMPLE pairs MATCH x WITH x MAXIMIZE SUM(w);
+----
+MATCH pairs two different columns
+
+statement error
+SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w * 2);
+----
+SAMPLE takes one weight column
+
+statement error
+SAMPLE pairs MATCH x WITH y MINIMIZE SUM(w);
+----
+SAMPLE maximizes
+
+# A trace returns the moves of the winning chain in place of its matching.
+# Played back, choosing and letting go, they leave exactly that matching, and
+# the last objective is the matching's.
+query II
+SELECT x, y FROM pql_exec('SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w) TOGETHER sets (g, x, y) SCORE s OPTIONS (trace = 1)')
+GROUP BY x, y HAVING sum(CASE WHEN chosen THEN 1 ELSE -1 END) = 1 ORDER BY x;
+----
+1	2
+3	4
+
+query RT
+SELECT arg_max(objective, step), max(sweep) <= 30 FROM pql_exec('SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w) TOGETHER sets (g, x, y) SCORE s OPTIONS (trace = 1, sweeps = 30)');
+----
+7.0	true
+
+# A pair is never chosen twice running, nor let go when it is not held.
+query I
+SELECT count(*) FROM (SELECT chosen, lag(chosen) OVER (PARTITION BY x, y ORDER BY step) AS before
+  FROM pql_exec('SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w) TOGETHER sets (g, x, y) SCORE s OPTIONS (trace = 1)'))
+WHERE chosen = before OR (before IS NULL AND NOT chosen);
+----
+0
+
+statement error
+SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w) OPTIONS (trace = 2);
+----
+trace is 0 or 1
+
+statement error
+SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w) OPTIONS (chains = 0);
+----
+chains must be between 1 and 1024
+
+statement error
+SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w) OPTIONS (heat = 3);
+----
+unknown SAMPLE option
+
+statement error
+SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w) TOGETHER sets (g, x, y);
+----
+TOGETHER says what a complete group is worth
+
+statement ok
+INSERT INTO pairs VALUES (2, 1, 9);
+
+statement error
+SAMPLE pairs MATCH x WITH y MAXIMIZE SUM(w);
+----
+twice
+
+statement ok
+CREATE TABLE selfish(x INT, y INT, w DOUBLE);
+
+statement ok
+INSERT INTO selfish VALUES (1, 1, 1);
+
+statement error
+SAMPLE selfish MATCH x WITH y MAXIMIZE SUM(w);
+----
+with itself
+
+statement error
+SAMPLE missing_table MATCH x WITH y MAXIMIZE SUM(w);
+----
+could not read the candidate pairs
+
+# sample is still an ordinary name.
+statement ok
+CREATE TABLE sample(score INT, match INT);
+
+query I
+SELECT count(*) FROM sample;
+----
+0
