@@ -329,10 +329,7 @@ static void CheckLink(const Database &db, const Link &lk, const std::vector<doub
 		}
 		la.link = li;
 		la.child_table = lk.child_table;
-		la.mean_cols = {amt_col};
-		la.mean_names = {"amount"};
-		la.mean_mu = {0.0};
-		la.mean_sd = {1.0};
+		la.Add(amt_col, "amount", 0.0, 1.0);
 		spec.link_aggs.push_back(la);
 		spec.ComputeWidth();
 		const AggCache cache = BuildAggCache(db, spec);

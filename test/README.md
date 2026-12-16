@@ -2,7 +2,8 @@
 
 `sql/` holds [SQLLogicTests](https://duckdb.org/dev/sqllogictest/intro.html)
 that exercise PQL through DuckDB: the parser extension, `pql_exec`,
-`pql_models`, error paths, quoting, schema changes and keys. Run them with
+`pql_models`, error paths, quoting, schema changes and keys, the learners
+(`pql_learners.test`) and `SAMPLE` (`pql_sample.test`). Run them with
 `make test` after `make`.
 
 `cpp/` holds standalone programs against `src/include/pql/` (via `pql.hpp`) that need

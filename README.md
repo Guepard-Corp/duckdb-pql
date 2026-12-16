@@ -53,7 +53,7 @@ That model is useless (0.439 is a coin flip) because the toy data has nothing
 to learn from: `churned` is `i % 5`, which no column explains. That is the point: PQL always tells you how
 good the model actually is, on rows it never trained on.
 
-## The six statements
+## The seven statements
 
 | statement | what it does |
 |---|---|
@@ -63,6 +63,7 @@ good the model actually is, on rows it never trained on.
 | `BACKTEST MODEL name` | replay the model row by row against what really happened |
 | `EXPLAIN MODEL name` | which features it relies on |
 | `DROP MODEL name` | forget it |
+| `SAMPLE pairs MATCH a WITH b MAXIMIZE SUM(weight) ...` | pick the pairs that go best together, when one choice depends on the others; needs no model ([reference](docs/reference.md#sample-choices-that-depend-on-each-other)) |
 
 `SELECT * FROM pql_models()` lists the models in the session. Every statement
 also works as a table function, `pql_exec('...')`, so you can join predictions
@@ -99,6 +100,25 @@ For forecasts, PQL only ever shows the model what was known before each row's
 anchor time, so the answer cannot leak into the features. `TRAIN` reports a
 `baseline` next to the score: what you would get by just repeating the last
 window. If the model does not beat it, you know.
+
+## Choosing a learner
+
+`TRAIN` fits a small neural network unless you say otherwise. `OPTIONS (arch = ...)`
+picks another learner on the same features:
+
+| `arch` | what it is | when to reach for it |
+|---|---|---|
+| `mlp` (default) | a small dense network | small data, a first look |
+| `gbt` | gradient-boosted trees | skewed amounts, counts that are mostly zero, wide tables |
+| `auto` | both, mixed by the validation rows | when you want the better of the two without guessing; costs both fits |
+| `sage` | a graph network over the related tables | when the signal sits several tables away |
+
+```sql
+TRAIN MODEL spend PREDICT SUM(orders.amount) FOR customers AT last_seen HORIZON 60 DAYS
+  OPTIONS (arch = 'auto');
+```
+
+The [reference](docs/reference.md#options) lists every option.
 
 ## From a prediction to a decision: `OPTIMIZE`
 
@@ -337,7 +357,8 @@ When v1.5.x support is dropped, `next` becomes `main`.
 
 - [Tutorial](docs/tutorial.md): a 15-minute walk from first model to backtest, with real output
 - [Reference](docs/reference.md): full syntax, options, result columns, and the current limitations
-- [How it works](docs/how-it-works.md): features, leakage, the two model architectures
+- [How it works](docs/how-it-works.md): features, leakage, the learners, `OPTIMIZE` and `SAMPLE`
+- [`examples/sample_demo.sql`](examples/sample_demo.sql): `SAMPLE` on four rows, with every clause
 - [Building and testing](docs/building.md): build from source, run the tests
 
 ## Good to know

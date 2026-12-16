@@ -63,7 +63,7 @@ child table has no clock, PQL follows a foreign key to find one (`line_items`
 dated by its `transaction`, for instance), so you rarely need to denormalize by
 hand.
 
-## Two architectures
+## The learners
 
 `arch = 'mlp'` (default) runs a small dense network over the entity's columns
 plus those aggregates. Cheap: 30 features on the tutorial dataset.
@@ -99,6 +99,55 @@ On the tutorial's spend forecast the dense model is ahead (56.13 MAE
 against 61.80, persistence 94.98) while carrying 30 features to `sage`'s 641
 parameters. `sage` earns its keep where structure reaches further than one hop,
 which is what the two-hop number above measures.
+
+### Trees, and letting validation choose
+
+`arch = 'gbt'` fits gradient-boosted trees on the same features as `mlp`
+([`gbt.hpp`](../src/include/pql/gbt.hpp)): histograms of at most 255 bins per
+feature, trees grown leaf by leaf, a logistic loss for a yes/no target and
+absolute error for a number, with each leaf of a regression tree reset to the
+median of its residuals. The validation fold decides how many trees are kept.
+Trees do not care how a feature is scaled and split cleanly on "never
+happened", which is where a small network struggles: skewed amounts, counts
+that are mostly zero.
+
+`arch = 'auto'` fits both and mixes them ([`blend.hpp`](../src/include/pql/blend.hpp)).
+The weight on the network is one of 0, ¼, ½, ¾, 1, whichever scores best on
+the validation fold, so `auto` is never worse on validation than either half.
+`ENSEMBLE = k` averages k networks from different seeds inside the mix, and
+`REFIT = 1` fits once more on the training and validation rows together once
+validation has chosen how long to train.
+
+`LADDER = 1` adds a third answer for a number that is really a count. Absolute
+error is minimised by the median, and trees look for it by nudging every row
+up or down with equal force, which is a weak signal when most rows are the
+same value. So `auto` also asks a ladder of yes/no questions, "at least 1?",
+"at least 2?", one tree model per rung: the median is the number of rungs more
+likely yes than no. It applies when the training labels take at most 16
+distinct values, and it replaces the mixture only when it scores better on the
+validation fold.
+
+## More of the database: panels and `HOPS`
+
+Two things widen what a row is described by; both are in the
+[reference](reference.md#a-panel-one-question-asked-of-the-same-things-at-many-dates).
+
+When the entity table is a panel (one row per entity per date, the answer in a
+column) and the statement declares `HORIZON`, the earlier answers of the same
+entity become features: the newest few, their mean, how old they are. An
+answer describes `(date, date + HORIZON]`, so it is read only once that window
+has closed before the row's own date. That rule is what keeps it from being a
+leak.
+
+`HOPS = 2` reads one table further in each direction: the columns of the table
+the entity row points at, and the columns of the other tables its child rows
+point at (a visit's ad, a review's product), averaged over the same windows as
+everything else.
+
+Features are measured back from the row's date, or from the end of the data
+when the row's date is later than anything the database holds. A row asked
+about next quarter is then described the way the training rows were, instead
+of as an entity that has been silent for three months.
 
 ## Deciding: `OPTIMIZE`
 
@@ -179,11 +228,52 @@ model, solved the way such models are in practice (`assign.hpp`):
 The model is asked once per resource and once for `ELSE`, exactly as `CHOOSE`
 asks it per value, so `prediction` is the value of *this task on this resource*.
 
+## Choices that depend on each other: `SAMPLE`
+
+`OPTIMIZE` works because each row has a value of its own and the limits are
+totals. Some problems have no such value: a pair is right or wrong depending on
+which other pairs are chosen. Three pieces of a torn page meet at a corner only
+if all three joins are made, and no single join says so.
+
+`SAMPLE` states such a problem as tables of numbers and searches it:
+
+- every candidate pair has a **weight**, its evidence by itself;
+- a thing is in **at most one** chosen pair;
+- a **group** of pairs (`TOGETHER`) adds its score when all of them are chosen;
+- a **point** (`APART`) adds its score for every two chosen pairs that meet
+  there without a group joining them.
+
+The sum of those is the objective. The search is a Gibbs sampler: it holds one
+set of chosen pairs and repeatedly takes one thing, computes the objective for
+each pair that thing could be in, and for no pair, with everything else held
+still, and draws one with probability proportional to
+`exp(objective / temperature)`. A second kind of move completes a whole group
+at once, since a group that only pays when complete would otherwise be reached
+by luck. The temperature falls from 2.0 on the first sweep to 0.05 on the last,
+so the search wanders early and settles late.
+
+Three choices in the implementation are worth knowing:
+
+1. **One code path for trying and doing.** A move's effect on the objective is
+   found by making the move and taking it back, with the same functions that
+   make it for real. There is no separate formula to keep in step.
+2. **Chains are independent.** Each starts from nothing with its own random
+   stream, derived from the seed and the chain's number. They run in parallel
+   and the best one wins, ties going to the lowest number, so the result is the
+   same on one core as on sixteen.
+3. **Evidence is precomputed.** The sampler knows nothing about what the things
+   are. Everything it uses is a lookup, which is why a problem with thousands
+   of candidate pairs takes well under a second.
+
+It lives in [`sample.hpp`](../src/include/pql/sample.hpp); the syntax is in the
+[reference](reference.md#sample-choices-that-depend-on-each-other).
+
 ## Performance
 
 The language lives in self-contained headers under
 [`src/include/pql/`](../src/include/pql/), one per part (grammar, data,
-features, each learner, training, prediction, the optimiser), pulled in by
+features, each learner, training, prediction, the optimiser, the sampler),
+pulled in by
 [`pql.hpp`](../src/include/pql/pql.hpp); none of them includes a DuckDB header.
 A learning algorithm is one header behind the `Learner` interface in
 `learner.hpp`, picked by `ARCH`.
@@ -208,8 +298,6 @@ can influence the model, straight from `DataChunk` buffers with no per-cell
 
 ---
 
----
-
 ## Worked examples
 
 [`examples/tutorial.sql`](../examples/tutorial.sql) is the dataset the
@@ -222,6 +310,9 @@ it creates its own tables and trains three models end to end.
 [`examples/optimize_demo.sql`](../examples/optimize_demo.sql) is
 self-contained too: a breakdown forecast turned into a maintenance plan, with
 service bays, a budget, and a plan chosen per truck.
+
+[`examples/sample_demo.sql`](../examples/sample_demo.sql) is `SAMPLE` on four
+rows: weights alone, then a group, then a point, then a trace.
 
 [`examples/sunnyside_demo.sql`](../examples/sunnyside_demo.sql) runs
 against a real point-of-sale database, with

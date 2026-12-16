@@ -82,8 +82,9 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 		}
 	}
 	ValidateExcluded(db, entity, stmt);
-	model.features = FitFeatureSpec(db, entity, stmt, anchor_col, target_col, max_mean_cols,
-	                                (int)stmt.options.Num("MAX_CATEGORIES", 16), train_cutoff);
+	model.features =
+	    FitFeatureSpec(db, entity, stmt, anchor_col, target_col, max_mean_cols,
+	                   (int)stmt.options.Num("MAX_CATEGORIES", 16), train_cutoff, (int)stmt.options.Num("HOPS", 1));
 	const AggCache cache = BuildAggCache(db, model.features);
 	Dataset ds = CollectExamples(db, stmt, model.features, cache, anchor_col, true);
 	if (ds.examples.empty()) {
@@ -200,6 +201,15 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 	const FitContext ctx {db, entity,     stmt,       model.features, ds,   tr,           va,
 	                      te, anchor_col, target_col, train_cutoff,   seed, model.target, cancelled};
 	model.learner->Fit(ctx, rep);
+	if (stmt.options.Num("REFIT", 0) > 0 && !va.empty()) {
+		rep.n_train = tr.size();
+		std::vector<size_t> all = tr;
+		all.insert(all.end(), va.begin(), va.end());
+		const std::vector<size_t> none;
+		const FitContext ctx_all {db, entity,     stmt,       model.features, ds,   all,          none,
+		                          te, anchor_col, target_col, train_cutoff,   seed, model.target, cancelled};
+		model.learner->Refit(ctx_all, rep);
+	}
 	rep.n_train = tr.size();
 	rep.n_val = va.size();
 	rep.n_test = te.size();
@@ -214,8 +224,15 @@ inline TrainReport TrainModel(const Database &db, const Statement &stmt, Model &
 }
 
 inline std::unique_ptr<Learner> MakeLearner(const Statement &stmt) {
-	if (ToUpper(stmt.options.Str("ARCH", "mlp")) == "SAGE") {
+	const std::string arch = ToUpper(stmt.options.Str("ARCH", "mlp"));
+	if (arch == "SAGE") {
 		return std::unique_ptr<Learner>(new SageLearner());
+	}
+	if (arch == "GBT") {
+		return std::unique_ptr<Learner>(new GbtLearner());
+	}
+	if (arch == "AUTO") {
+		return std::unique_ptr<Learner>(new BlendLearner());
 	}
 	return std::unique_ptr<Learner>(new MlpLearner());
 }

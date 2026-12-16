@@ -211,6 +211,18 @@ int main() {
 			oks++;
 		}
 	}
+	std::printf("== SAMPLE\n");
+	Ok("SAMPLE pairs MATCH a WITH b MAXIMIZE SUM(w)", "SAMPLE pairs MATCH a WITH b MAXIMIZE SUM(w)");
+	Ok("SAMPLE pairs MATCH a WITH b MAXIMIZE SUM(w) TOGETHER sets (g, a, b) SCORE s",
+	   "TOGETHER sets (g, a, b) SCORE s");
+	Ok("SAMPLE pairs MATCH a WITH b MAXIMIZE SUM(w) APART points (p, a, b) SCORE s", "APART points (p, a, b) SCORE s");
+	Ok("SAMPLE pairs MATCH a WITH b MAXIMIZE SUM(w) OPTIONS (chains = 2, sweeps = 40, seed = 3, trace = 1)",
+	   "OPTIONS (chains = 2, sweeps = 40, seed = 3, trace = 1)");
+	Err("SAMPLE pairs MATCH a WITH b MINIMIZE SUM(w)", "SAMPLE maximizes");
+	Err("SAMPLE pairs MATCH a WITH b MAXIMIZE SUM(w) OPTIONS (chains = 0)", "chains must be between 1 and 1024");
+	Err("SAMPLE pairs MATCH a WITH b MAXIMIZE SUM(w) OPTIONS (trace = 2)", "trace is 0 or 1");
+	Err("SAMPLE pairs MATCH a WITH b MAXIMIZE SUM(w) OPTIONS (heat = 3)", "it takes chains, sweeps, seed and trace");
+	Err("SAMPLE pairs MATCH a WITH b MAXIMIZE SUM(w) APART points (p, a, b)", "APART says what two unrelated pairs");
 	std::printf("\n%d passed, %d failed\n", oks, fails);
 	return fails ? 1 : 0;
 }

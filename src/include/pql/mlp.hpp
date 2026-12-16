@@ -15,6 +15,7 @@ namespace pql {
 // vocabulary does.
 struct MlpLearner : Learner {
 	int hidden = 64;
+	int best_epoch = -1;       // the epoch validation kept, counted from 0
 	std::vector<float> w1, b1; // width x hidden
 	std::vector<float> w2, b2; // hidden x hidden
 	std::vector<float> w3, b3; // hidden x 1
@@ -95,6 +96,17 @@ struct MlpLearner : Learner {
 	void Score(const ScoreContext &ctx, const std::vector<size_t> &rows, std::vector<double> &out) const override {
 		EvalScratch scratch;
 		ScoreInto(ctx.ds, ctx.target, rows, scratch, out, ctx.cancelled);
+	}
+
+	void Refit(const FitContext &all, TrainReport &rep) override {
+		if (best_epoch < 0) {
+			return;
+		}
+		Statement st = all.stmt;
+		SetOption(st, "EPOCHS", double(best_epoch + 1));
+		TrainReport second = rep;
+		Fit(WithStatement(all, st), second);
+		AdoptTest(second, rep);
 	}
 
 	void Fit(const FitContext &ctx, TrainReport &rep) override {
@@ -298,6 +310,7 @@ struct MlpLearner : Learner {
 					bw3 = w3;
 					bb3 = b3;
 					have_val = true;
+					best_epoch = ep;
 				}
 			}
 		}
