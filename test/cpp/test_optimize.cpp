@@ -10,23 +10,30 @@
 #include "pql/pql.hpp"
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <random>
 #include <set>
 using namespace pql;
 
-// Timing checks are for an optimised build; a sanitised one runs many times slower.
+// The timing checks are there to catch a solver that has become many times
+// slower, not to measure the machine. Two things make a healthy run slow, and
+// each widens the limits: a sanitised build, and a shared CI machine, which is
+// several times slower than a laptop and varies from run to run (GitHub
+// Actions sets CI). Without the second, a busy runner fails the build with
+// nothing wrong: the same commit passed on one run and failed on the next.
 #if defined(__SANITIZE_ADDRESS__)
-static const double kSlow = 25;
+static const double kSanitised = 25;
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer)
-static const double kSlow = 25;
+static const double kSanitised = 25;
 #else
-static const double kSlow = 1;
+static const double kSanitised = 1;
 #endif
 #else
-static const double kSlow = 1;
+static const double kSanitised = 1;
 #endif
+static const double kSlow = kSanitised * (std::getenv("CI") ? 5 : 1);
 
 static int fails = 0, oks = 0;
 #define CHECK(cond, ...)                                                                                               \
