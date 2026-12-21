@@ -12,7 +12,7 @@ set(CMAKE_CXX_STANDARD
     CACHE STRING "C++ standard to enforce")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-include_directories(src/include)
+include_directories(src/include core/include)
 
 # pql/pql.hpp includes the language in parts (grammar, data, features, the
 # learners, training, prediction, optimisation), all header-only with no

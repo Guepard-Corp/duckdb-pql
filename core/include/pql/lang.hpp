@@ -863,6 +863,7 @@ struct StatementData {
 	bool if_exists = false;
 	std::string model; // TRAIN MODEL <model> / USING MODEL <model>
 	PredictExpr target;
+	std::string entity_schema;
 	std::string entity_table;
 	std::string entity_alias;
 	// Columns the model must not look at. A leaky field, a free-text note, or
@@ -904,6 +905,10 @@ struct Statement : StatementData {
 		return *this;
 	}
 
+	std::string QualifiedEntity() const {
+		return entity_schema.empty() ? QuoteIdent(entity_table) : QuoteIdent(entity_schema) + "." + QuoteIdent(entity_table);
+	}
+
 	// The alias a filter may use for the entity; falls back to the table name.
 	const std::string &EntityName() const {
 		return entity_alias.empty() ? entity_table : entity_alias;
@@ -940,7 +945,7 @@ struct Statement : StatementData {
 		}
 		if (kind == StmtKind::OPTIMIZE) {
 			const OptimizeSpec &o = optimize;
-			s = std::string(o.explain ? "EXPLAIN " : "") + "OPTIMIZE " + QuoteIdent(entity_table);
+			s = std::string(o.explain ? "EXPLAIN " : "") + "OPTIMIZE " + QualifiedEntity();
 			if (!entity_alias.empty()) {
 				s += " AS " + QuoteIdent(entity_alias);
 			}
@@ -972,7 +977,7 @@ struct Statement : StatementData {
 		        ? ((or_replace ? "TRAIN OR REPLACE MODEL " : "TRAIN MODEL ") + QuoteIdent(model) + " PREDICT ")
 		        : std::string("PREDICT ");
 		s += target.ToString();
-		s += " FOR " + QuoteIdent(entity_table);
+		s += " FOR " + QualifiedEntity();
 		if (!entity_alias.empty()) {
 			s += " AS " + QuoteIdent(entity_alias);
 		}
@@ -1099,7 +1104,7 @@ public:
 				if (PeekKw("FOR")) {
 					Once(seen_for, "FOR");
 					Next();
-					st.entity_table = ExpectIdent("entity table");
+					ParseEntity(st, "entity table");
 				} else if (PeekKw("WHERE")) {
 					Once(seen_w, "WHERE");
 					Next();
@@ -1120,7 +1125,7 @@ public:
 				if (PeekKw("FOR")) {
 					Once(seen_for, "FOR");
 					Next();
-					st.entity_table = ExpectIdent("entity table");
+					ParseEntity(st, "entity table");
 				} else if (PeekKw("WHERE")) {
 					Once(seen_w, "WHERE");
 					Next();
@@ -1159,7 +1164,7 @@ public:
 		st.target = ParsePredictExpr();
 
 		ExpectKw("FOR");
-		st.entity_table = ExpectIdent("entity table");
+		ParseEntity(st, "entity table");
 		if (AcceptKw("AS")) {
 			st.entity_alias = ExpectIdent("alias");
 		} else if (Peek().kind == Tok::IDENT && !IsClauseStart(Peek().upper)) {
@@ -1657,7 +1662,7 @@ private:
 		Statement st;
 		st.kind = StmtKind::OPTIMIZE;
 		st.optimize.explain = explain;
-		st.entity_table = ExpectIdent("table to optimize over");
+		ParseEntity(st, "table to optimize over");
 		if (AcceptKw("AS")) {
 			st.entity_alias = ExpectIdent("alias");
 		} else if (Peek().kind == Tok::IDENT && !IsClauseStart(Peek().upper)) {
@@ -2388,6 +2393,13 @@ private:
 	void ExpectPunct(const char *p) {
 		if (!AcceptPunct(p)) {
 			throw ParseError(std::string("expected '") + p + "' but found '" + Peek().text + "'", Peek().pos);
+		}
+	}
+	void ParseEntity(Statement &st, const char *what) {
+		st.entity_table = ExpectIdent(what);
+		if (AcceptPunct(".")) {
+			st.entity_schema = st.entity_table;
+			st.entity_table = ExpectIdent(what);
 		}
 	}
 	std::string ExpectIdent(const char *what) {

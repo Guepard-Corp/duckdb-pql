@@ -103,7 +103,7 @@ which is what the two-hop number above measures.
 ### Trees, and letting validation choose
 
 `arch = 'gbt'` fits gradient-boosted trees on the same features as `mlp`
-([`gbt.hpp`](../src/include/pql/gbt.hpp)): histograms of at most 255 bins per
+([`gbt.hpp`](../core/include/pql/gbt.hpp)): histograms of at most 255 bins per
 feature, trees grown leaf by leaf, a logistic loss for a yes/no target and
 absolute error for a number, with each leaf of a regression tree reset to the
 median of its residuals. The validation fold decides how many trees are kept.
@@ -111,7 +111,7 @@ Trees do not care how a feature is scaled and split cleanly on "never
 happened", which is where a small network struggles: skewed amounts, counts
 that are mostly zero.
 
-`arch = 'auto'` fits both and mixes them ([`blend.hpp`](../src/include/pql/blend.hpp)).
+`arch = 'auto'` fits both and mixes them ([`blend.hpp`](../core/include/pql/blend.hpp)).
 The weight on the network is one of 0, ¼, ½, ¾, 1, whichever scores best on
 the validation fold, so `auto` is never worse on validation than either half.
 `ENSEMBLE = k` averages k networks from different seeds inside the mix, and
@@ -265,16 +265,16 @@ Three choices in the implementation are worth knowing:
    are. Everything it uses is a lookup, which is why a problem with thousands
    of candidate pairs takes well under a second.
 
-It lives in [`sample.hpp`](../src/include/pql/sample.hpp); the syntax is in the
+It lives in [`sample.hpp`](../core/include/pql/sample.hpp); the syntax is in the
 [reference](reference.md#sample-choices-that-depend-on-each-other).
 
 ## Performance
 
 The language lives in self-contained headers under
-[`src/include/pql/`](../src/include/pql/), one per part (grammar, data,
+[`core/include/pql/`](../core/include/pql/), one per part (grammar, data,
 features, each learner, training, prediction, the optimiser, the sampler),
 pulled in by
-[`pql.hpp`](../src/include/pql/pql.hpp); none of them includes a DuckDB header.
+[`pql.hpp`](../core/include/pql/pql.hpp); none of them includes a DuckDB header.
 A learning algorithm is one header behind the `Learner` interface in
 `learner.hpp`, picked by `ARCH`.
 
