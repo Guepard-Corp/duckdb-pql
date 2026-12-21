@@ -1,6 +1,6 @@
 #
-# The language (src/include/pql/pql.hpp) is tested without DuckDB: each file
-# under test/cpp is a standalone program. This runs them on both compilers the
+# The language (pql-core/include/pql/pql.hpp) is tested without DuckDB: each
+# file under pql-core/test/cpp is a standalone program. This runs them on both compilers the
 # distribution pipeline uses, plus the fuzzer and degenerate-data harness under
 # sanitizers, which is how most of what they guard was found.
 #
@@ -30,6 +30,8 @@ jobs:
             cxx: clang++
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch pql-core
+        run: git submodule update --init pql-core
       - name: Standalone tests
         run: make test_cpp CXX=${{ matrix.cxx }}
       - name: Sanitized fuzz and degenerate runs

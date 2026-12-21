@@ -18,9 +18,11 @@ which any DuckDB of the same version can load:
 LOAD 'build/release/extension/pql/pql.duckdb_extension';
 ```
 
-The language itself is tested without DuckDB. Each file under
-[`test/cpp`](../test/cpp) is a standalone program against
-[`pql.hpp`](../core/include/pql/pql.hpp) and the headers it includes:
+The language itself lives in its own repository,
+[pql-core](https://github.com/Guepard-Corp/pql-core), pinned here as the
+`pql-core` submodule, and is tested without DuckDB. Each file under
+[`pql-core/test/cpp`](../pql-core/test/cpp) is a standalone program against
+[`pql.hpp`](../pql-core/include/pql/pql.hpp) and the headers it includes:
 
 ```bash
 make test_cpp             # parse, model, categorical, links, degenerate, fuzz, optimize
@@ -37,6 +39,21 @@ make test_cpp_sanitize    # the fuzzer, the degenerate harness, links and optimi
 | `test_fuzz.cpp` | mutated statements and garbage, checking that anything accepted round-trips |
 | `test_optimize.cpp` | `OPTIMIZE`: grammar, expressions, the solver against brute force and exact programmes, and plans whose best answer is known |
 | `test_memory.cpp` | allocation discipline (see below) |
+
+To try a change to the language before it is committed in pql-core, build
+against another checkout of it:
+
+```bash
+GEN=ninja make EXT_FLAGS="-DPQL_CORE_DIR=$HOME/src/pql-core"
+make test_cpp PQL_CORE_DIR=$HOME/src/pql-core
+```
+
+To take a newer pql-core, move the submodule and commit the new pin:
+
+```bash
+git submodule update --remote pql-core
+git add pql-core
+```
 
 PQL was developed inside a fork of DuckDB, where the same headers are compiled
 in-tree as part of `core_functions`. That fork, with its own tests and the

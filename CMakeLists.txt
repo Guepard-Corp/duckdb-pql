@@ -12,7 +12,21 @@ set(CMAKE_CXX_STANDARD
     CACHE STRING "C++ standard to enforce")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-include_directories(src/include core/include)
+# The language lives in its own repository, pql-core, pinned here as a
+# submodule. To build against another checkout of it (to try a change to the
+# core before it is committed there), pass -DPQL_CORE_DIR=/path/to/pql-core, or
+# with make: EXT_FLAGS="-DPQL_CORE_DIR=/path/to/pql-core".
+set(PQL_CORE_DIR
+    "${CMAKE_CURRENT_LIST_DIR}/pql-core"
+    CACHE PATH "The pql-core checkout to build against")
+if(NOT EXISTS "${PQL_CORE_DIR}/include/pql/pql.hpp")
+  message(
+    FATAL_ERROR
+      "pql-core not found at ${PQL_CORE_DIR}. Run: git submodule update --init pql-core"
+  )
+endif()
+
+include_directories(src/include "${PQL_CORE_DIR}/include")
 
 # pql/pql.hpp includes the language in parts (grammar, data, features, the
 # learners, training, prediction, optimisation), all header-only with no

@@ -6,3 +6,7 @@
 	path = extension-ci-tools
 	url = https://github.com/duckdb/extension-ci-tools
 	branch = main
+[submodule "pql-core"]
+	path = pql-core
+	url = https://github.com/Guepard-Corp/pql-core
+	branch = main
