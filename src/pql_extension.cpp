@@ -22,6 +22,7 @@
 #include "pql/session.hpp"
 
 #include <mutex>
+#include <unordered_map>
 
 namespace duckdb {
 
@@ -437,6 +438,22 @@ struct PqlBindData : public TableFunctionData, public pql::host::ResultSink {
 	void End() override {
 		Flush();
 	}
+	// For a statement answered here in DuckDB's own types: set names and types,
+	// then BeginNative, Emit per row, Flush.
+	void BeginNative() {
+		rows = make_uniq<ColumnDataCollection>(context, types);
+		staging.Destroy();
+		staging.Initialize(Allocator::Get(context), types);
+		staged = 0;
+	}
+	void Emit(const std::vector<Value> &row) {
+		for (idx_t c = 0; c < row.size() && c < staging.ColumnCount(); c++) {
+			staging.data[c].SetValue(staged, row[c]);
+		}
+		if (++staged == STANDARD_VECTOR_SIZE) {
+			Flush();
+		}
+	}
 	void Flush() {
 		if (!rows || staged == 0) {
 			return;
@@ -453,9 +470,249 @@ struct PqlGlobalState : public GlobalTableFunctionState {
 	bool started = false;
 };
 
+static void CheckCancelled(ClientContext &context) {
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
+}
+
+// ---------------------------------------------------------------------------
+// SAMPLE
+// ---------------------------------------------------------------------------
+
+// What SAMPLE reads from its tables, in the shape the sampler wants: things
+// numbered from zero, and groups and points holding indices into `pairs`.
+struct SampleInput {
+	std::vector<pql::SamplePair> pairs;
+	std::vector<Value> left, right;  // the two MATCH values of each pair, as they were read
+	vector<LogicalType> match_types; // and the types of those two columns
+	std::vector<pql::SampleGroup> groups;
+	std::vector<pql::SamplePoint> points;
+	int32_t things = 0;
+};
+
+// SAMPLE is answered here and not by the core's session layer, which would
+// read the tables in PQL's four column layouts: this way the MATCH columns come
+// back in the types they have in the table, and a view works as a table does.
+//
+// Reads the tables a SAMPLE statement names, with plain queries: every piece of
+// evidence is already a number in a column, so there is nothing to featurize
+// and no model to load. The candidate pairs come first, because the other two
+// tables refer to them.
+class SampleReader {
+public:
+	SampleReader(ClientContext &context, const pql::SampleSpec &spec, const std::string &pairs_table)
+	    : context_(context), spec_(spec), con_(DatabaseInstance::GetDatabase(context)) {
+		ReadPairs(pairs_table);
+		if (!spec_.groups.empty()) {
+			ReadGroups();
+		}
+		if (!spec_.points.empty()) {
+			ReadPoints();
+		}
+		in.things = (int32_t)thing_id_.size();
+	}
+
+	SampleInput in;
+
+private:
+	// Runs a query and hands every row to `row(chunk, i)`. Returns the column types.
+	template <class F>
+	vector<LogicalType> EachRow(const std::string &sql, const char *what, F &&row) {
+		auto result = con_.Query(sql);
+		if (result->HasError()) {
+			throw InvalidInputException("pql: SAMPLE could not read %s: %s", what, result->GetError());
+		}
+		while (true) {
+			auto chunk = result->Fetch();
+			if (!chunk || chunk->size() == 0) {
+				break;
+			}
+			for (idx_t i = 0; i < chunk->size(); i++) {
+				row(*chunk, i);
+			}
+		}
+		CheckCancelled(context_);
+		return result->types;
+	}
+
+	// "SELECT id, a, b, CAST(score AS DOUBLE) FROM table WHERE id IS NOT NULL": the
+	// shape of both the TOGETHER and the APART table.
+	static std::string SetQuery(const std::string &table, const std::string &id, const std::string &a,
+	                            const std::string &b, const std::string &score) {
+		const std::string q = pql::QuoteIdent(id);
+		return "SELECT " + q + ", " + pql::QuoteIdent(a) + ", " + pql::QuoteIdent(b) + ", CAST(" +
+		       pql::QuoteIdent(score) + " AS DOUBLE) FROM " + pql::QuoteIdent(table) + " WHERE " + q + " IS NOT NULL";
+	}
+
+	// Things are whatever the two MATCH columns hold; they are numbered as they appear.
+	int32_t ThingOf(const Value &v) {
+		return thing_id_.emplace(v.ToString(), (int32_t)thing_id_.size()).first->second;
+	}
+	static uint64_t PairKey(int32_t a, int32_t b) {
+		return ((uint64_t)(uint32_t)std::min(a, b) << 32) | (uint64_t)(uint32_t)std::max(a, b);
+	}
+	// The candidate pair joining these two values, either way round, or -1 when there is none.
+	int32_t PairOf(const Value &a, const Value &b) const {
+		if (a.IsNull() || b.IsNull()) {
+			return -1;
+		}
+		auto ia = thing_id_.find(a.ToString()), ib = thing_id_.find(b.ToString());
+		if (ia == thing_id_.end() || ib == thing_id_.end()) {
+			return -1;
+		}
+		auto it = pair_id_.find(PairKey(ia->second, ib->second));
+		return it == pair_id_.end() ? -1 : it->second;
+	}
+	static double Score(const Value &v, const char *what, const std::string &name) {
+		if (v.IsNull() || !std::isfinite(v.GetValue<double>())) {
+			throw InvalidInputException("pql: SAMPLE needs a finite score for %s %s", what, name);
+		}
+		return v.GetValue<double>();
+	}
+
+	void ReadPairs(const std::string &table) {
+		const std::string sql = "SELECT " + pql::QuoteIdent(spec_.a) + ", " + pql::QuoteIdent(spec_.b) + ", CAST(" +
+		                        pql::QuoteIdent(spec_.weight) + " AS DOUBLE) FROM " + pql::QuoteIdent(table);
+		in.match_types = EachRow(sql, "the candidate pairs", [&](DataChunk &chunk, idx_t i) {
+			const Value va = chunk.GetValue(0, i), vb = chunk.GetValue(1, i), vw = chunk.GetValue(2, i);
+			if (va.IsNull() || vb.IsNull()) {
+				return; // a row that names no pair proposes nothing
+			}
+			if (vw.IsNull() || !std::isfinite(vw.GetValue<double>())) {
+				throw InvalidInputException("pql: SAMPLE needs a finite weight on every pair; (%s, %s) has none",
+				                            va.ToString(), vb.ToString());
+			}
+			pql::SamplePair p;
+			p.a = ThingOf(va);
+			p.b = ThingOf(vb);
+			p.weight = vw.GetValue<double>();
+			if (p.a == p.b) {
+				throw InvalidInputException("pql: SAMPLE cannot pair %s with itself", va.ToString());
+			}
+			if (!pair_id_.emplace(PairKey(p.a, p.b), (int32_t)in.pairs.size()).second) {
+				throw InvalidInputException("pql: SAMPLE found the pair (%s, %s) twice; keep one row per pair, for "
+				                            "example WHERE %s < %s",
+				                            va.ToString(), vb.ToString(), spec_.a, spec_.b);
+			}
+			in.pairs.push_back(p);
+			in.left.push_back(va);
+			in.right.push_back(vb);
+		});
+		in.match_types.resize(2);
+	}
+
+	// TOGETHER: one group per value of the group column, its rows read side by
+	// side. A group naming a pair that is not a candidate can never be complete,
+	// so it is left out whole.
+	void ReadGroups() {
+		const std::string sql = SetQuery(spec_.groups, spec_.group, spec_.group_a, spec_.group_b, spec_.score) +
+		                        " ORDER BY " + pql::QuoteIdent(spec_.group);
+		std::string current;
+		bool open = false, usable = true;
+		auto close = [&]() {
+			if (open && !usable) {
+				in.groups.pop_back();
+			}
+		};
+		EachRow(sql, "the groups", [&](DataChunk &chunk, idx_t i) {
+			const std::string name = chunk.GetValue(0, i).ToString();
+			const double score = Score(chunk.GetValue(3, i), "group", name);
+			if (!open || name != current) {
+				close();
+				in.groups.emplace_back();
+				in.groups.back().score = score;
+				current = name;
+				open = usable = true;
+			} else if (in.groups.back().score != score) {
+				throw InvalidInputException("pql: group %s has two different scores; a group has one", name);
+			}
+			const int32_t pair = PairOf(chunk.GetValue(1, i), chunk.GetValue(2, i));
+			if (pair < 0) {
+				usable = false;
+			} else {
+				in.groups.back().pairs.push_back(pair);
+			}
+		});
+		close();
+	}
+
+	// APART: which pairs meet at which point. A row naming a pair that is not a
+	// candidate says nothing, since that pair is never chosen.
+	void ReadPoints() {
+		const std::string sql = SetQuery(spec_.points, spec_.point, spec_.point_a, spec_.point_b, spec_.point_score);
+		std::unordered_map<std::string, int32_t> point_id;
+		EachRow(sql, "the points", [&](DataChunk &chunk, idx_t i) {
+			const std::string name = chunk.GetValue(0, i).ToString();
+			const double score = Score(chunk.GetValue(3, i), "point", name);
+			auto slot = point_id.emplace(name, (int32_t)in.points.size());
+			if (slot.second) {
+				in.points.emplace_back();
+				in.points.back().score = score;
+			} else if (in.points[(size_t)slot.first->second].score != score) {
+				throw InvalidInputException("pql: point %s has two different scores; a point has one", name);
+			}
+			const int32_t pair = PairOf(chunk.GetValue(1, i), chunk.GetValue(2, i));
+			if (pair >= 0) {
+				in.points[(size_t)slot.first->second].pairs.push_back(pair);
+			}
+		});
+	}
+
+	ClientContext &context_;
+	const pql::SampleSpec &spec_;
+	Connection con_;
+	std::unordered_map<std::string, int32_t> thing_id_;
+	std::unordered_map<uint64_t, int32_t> pair_id_; // the two things of a pair -> its index
+};
+
+// SAMPLE: read the tables, draw, and return the chosen pairs, one row each. With
+// trace = 1 the rows are the winning chain's moves instead.
+static void RunSampleStmt(ClientContext &context, pql::Statement &stmt, PqlBindData &bind) {
+	const pql::SampleSpec &spec = stmt.sample;
+	const SampleInput in = SampleReader(context, spec, stmt.entity_table).in;
+
+	pql::SampleOptions opt;
+	opt.chains = (int)spec.chains;
+	opt.sweeps = (int)spec.sweeps;
+	opt.seed = (uint64_t)spec.seed;
+	opt.trace = spec.trace;
+	pql::SampleResult out;
+	if (!in.pairs.empty()) {
+		pql::MatchSampler sampler(in.things, in.pairs, in.groups, in.points);
+		out = sampler.Run(opt, [&context]() { CheckCancelled(context); });
+	}
+
+	if (spec.trace) {
+		bind.names = {"step", "sweep", spec.a, spec.b, "chosen", "objective"};
+		bind.types = {LogicalType::BIGINT, LogicalType::BIGINT,  in.match_types[0],
+		              in.match_types[1],   LogicalType::BOOLEAN, LogicalType::DOUBLE};
+		bind.BeginNative();
+		int64_t step = 0;
+		for (const pql::SampleMove &m : out.moves) {
+			bind.Emit({Value::BIGINT(++step), Value::BIGINT(m.sweep), in.left[(size_t)m.pair], in.right[(size_t)m.pair],
+			           Value::BOOLEAN(m.added), Value::DOUBLE(m.objective)});
+		}
+		return;
+	}
+	bind.names = {spec.a, spec.b, "weight", "objective"};
+	bind.types = {in.match_types[0], in.match_types[1], LogicalType::DOUBLE, LogicalType::DOUBLE};
+	bind.BeginNative();
+	for (int32_t r : out.chosen) {
+		bind.Emit({in.left[(size_t)r], in.right[(size_t)r], Value::DOUBLE(in.pairs[(size_t)r].weight),
+		           Value::DOUBLE(out.objective)});
+	}
+}
+
 static void RunStatement(ClientContext &context, const std::string &query, PqlBindData &bind) {
 	DuckHost host(context);
 	try {
+		pql::Statement stmt = pql::Parse(query);
+		if (stmt.kind == pql::StmtKind::SAMPLE) {
+			RunSampleStmt(context, stmt, bind);
+			bind.Flush();
+			return;
+		}
 		pql::Execute(query, host, bind);
 	} catch (const pql::ParseError &e) {
 		throw ParserException("PQL: %s", e.what());
