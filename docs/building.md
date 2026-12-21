@@ -100,6 +100,63 @@ Fix the language in pql-core, never in the `pql-core/` folder here: that folder
 is a checkout of the other repository, and a change made in it is lost the next
 time the pin moves.
 
+## Releasing to the community registry
+
+`INSTALL pql FROM community` serves what the DuckDB community registry built
+from this repository. The registry never sees pql-core directly: its entry
+names one commit of this repository per DuckDB line, and each of those commits
+carries the core it was tested with. So a change to the language reaches users
+in four steps.
+
+1. **Change the core.** In pql-core: make the change, `make test_cpp`, commit,
+   push.
+
+2. **Take it here, on `main`** (DuckDB v1.5.x):
+
+   ```bash
+   git submodule update --remote pql-core
+   GEN=ninja make && make test && make test_cpp
+   git add pql-core
+   git commit -m "pql-core: <what the update brings>"
+   git push
+   ```
+
+   If users will see the change, raise `version` in
+   [`community-extensions/description.yml`](../community-extensions/description.yml),
+   and update the text there if a statement or option was added.
+
+3. **Take it on `next`** (DuckDB v2.0) the same way. The registry builds the
+   two lines from two commits, so a line whose branch was not updated keeps
+   serving the old core. Until `next` takes the core as a submodule as `main`
+   does, its copy of the language under `src/include/pql` has to be brought up
+   to date by hand.
+
+4. **Move the registry entry.** Open a pull request on
+   [duckdb/community-extensions](https://github.com/duckdb/community-extensions)
+   that changes `extensions/pql/description.yml`:
+
+   | key | set it to |
+   |---|---|
+   | `variegata` | the new commit on `main` |
+   | `ref` | the new commit on `next` |
+   | `version` | the new version, if it was raised |
+
+   `community-extensions/description.yml` in this repository is the copy to
+   start from. The registry's CI clones this repository with its submodules,
+   so it fetches pql-core by itself, and builds every platform. Wait for that
+   build to pass before asking for the merge: it is the first place the
+   Windows and WebAssembly builds run.
+
+Once the pull request is merged and the build is published, users get the new
+version with:
+
+```sql
+FORCE INSTALL pql FROM community;   -- or: UPDATE EXTENSIONS;
+```
+
+Until step 4, nothing changes for them, whatever has been pushed to pql-core or
+to this repository.
+
 PQL was developed inside a fork of DuckDB, where the same headers are compiled
 in-tree as part of `core_functions`. That fork, with its own tests and the
 history of the language, is the `duckdb-fork` branch of this repository.

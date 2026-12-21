@@ -353,6 +353,9 @@ The registry builds each DuckDB line from the commit its key names
 tested). Keeping both branches is what lets PQL ship for both lines at once.
 When v1.5.x support is dropped, `next` becomes `main`.
 
+The steps from a change in the language to a published update are in
+[Building and testing](docs/building.md#releasing-to-the-community-registry).
+
 ## Learn more
 
 - [Tutorial](docs/tutorial.md): a 15-minute walk from first model to backtest, with real output
