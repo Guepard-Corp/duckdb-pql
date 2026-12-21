@@ -359,7 +359,11 @@ When v1.5.x support is dropped, `next` becomes `main`.
 - [Reference](docs/reference.md): full syntax, options, result columns, and the current limitations
 - [How it works](docs/how-it-works.md): features, leakage, the learners, `OPTIMIZE` and `SAMPLE`
 - [`examples/sample_demo.sql`](examples/sample_demo.sql): `SAMPLE` on four rows, with every clause
-- [Building and testing](docs/building.md): build from source, run the tests
+- [Building and testing](docs/building.md): build from source, run the tests, take a newer pql-core
+
+The language itself lives in [pql-core](https://github.com/Guepard-Corp/pql-core),
+which this repository includes as a submodule: clone with
+`git clone --recurse-submodules`. This repository is the DuckDB binding.
 
 ## Good to know
 
