@@ -222,3 +222,30 @@ query I
 SELECT count(*) FROM pql_exec('PREDICT COUNT("qn""ev") FOR qn WHERE id < 6 USING MODEL qn_m');
 ----
 6
+
+# BACKTEST and EXPLAIN MODEL name only the model, and its target may filter on a
+# text column of the child that nothing else needs: that column has to be read.
+statement ok
+CREATE TABLE ft_users AS
+  SELECT i AS id, TIMESTAMP '2024-01-01' + INTERVAL (i % 200) DAY AS ts, (i * 37 % 100)::DOUBLE AS score
+  FROM range(600) t(i);
+
+statement ok
+CREATE TABLE ft_events AS
+  SELECT row_number() OVER () AS id, u.id AS ft_users_id, u.ts + INTERVAL ((k * 11) % 80 - 40) DAY AS ts,
+         (1.5 + k) AS amount, (['web', 'shop'])[1 + k % 2] AS channel
+  FROM ft_users u, range(8) r(k) WHERE k < u.id % 9;
+
+statement ok
+TRAIN MODEL ft PREDICT COUNT(ft_events WHERE ft_events.channel = 'web') FOR ft_users AT ts HORIZON 7 DAYS OPTIONS (epochs = 3);
+
+query I
+SELECT CAST(count(*) > 0 AND count(*) = count(predicted) AND count(*) = count(actual) AS INTEGER)
+FROM pql_exec('BACKTEST MODEL ft FROM ''2024-05-01''');
+----
+1
+
+query I
+SELECT CAST(count(*) > 0 AS INTEGER) FROM pql_exec('EXPLAIN MODEL ft');
+----
+1
