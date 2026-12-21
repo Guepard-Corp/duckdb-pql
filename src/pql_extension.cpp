@@ -301,12 +301,13 @@ public:
 	}
 
 	// Approximate, and computed inside DuckDB without materialising the columns.
-	std::vector<int64_t> DistinctCounts(const pql::host::TableInfo &table, const std::vector<size_t> &columns) override {
+	std::vector<int64_t> DistinctCounts(const pql::host::TableInfo &table,
+	                                    const std::vector<size_t> &columns) override {
 		std::vector<int64_t> out(columns.size(), -1);
 		std::string select;
 		for (const size_t c : columns) {
-			select += std::string(select.empty() ? "" : ", ") + "approx_count_distinct(" + QuoteIdent(table.columns[c]) +
-			          ")";
+			select +=
+			    std::string(select.empty() ? "" : ", ") + "approx_count_distinct(" + QuoteIdent(table.columns[c]) + ")";
 		}
 		if (select.empty()) {
 			return out;
