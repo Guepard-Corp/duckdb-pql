@@ -166,6 +166,33 @@ FROM pql_exec('BACKTEST MODEL sage2 FROM ''2024-06-01''');
 ----
 1
 
+# a run whose best validation epoch is not the last one reports the test metric of
+# the model it keeps (on this data, with two child tables, epoch 20 is not the best one)
+statement ok
+CREATE TABLE sr_users AS
+  SELECT i AS id, TIMESTAMP '2024-01-01' + INTERVAL '1 day' * (i % 200) AS ts, (i % 9) * 1.0 AS score
+  FROM range(600) t(i);
+
+statement ok
+CREATE TABLE sr_events AS
+  SELECT row_number() OVER () AS id, u.id AS sr_user_id,
+         CASE WHEN k % 4 = 3 THEN NULL
+              ELSE u.ts + INTERVAL '1 day' * ((k * 7) % 45 - 20) + INTERVAL '1 second' * (k % 3) END AS ts,
+         1.0 + k AS v
+  FROM sr_users u, range(12) r(k) WHERE k < (u.id % 12);
+
+statement ok
+CREATE TABLE sr_visits AS SELECT id, sr_user_id, ts, v FROM sr_events;
+
+statement ok
+CREATE TABLE trs20 AS SELECT * FROM pql_exec('TRAIN MODEL sage2e PREDICT COUNT(sr_events) FOR sr_users AT ts HORIZON 30 DAYS SPLIT TEMPORAL VALIDATE FROM ''2024-04-01'' TEST FROM ''2024-06-01'' OPTIONS (epochs = 20, hidden = 16, arch = ''sage'', layers = 2)');
+
+query I
+SELECT CAST(round(avg(abs(error)), 9) = round((SELECT test FROM trs20), 9) AS INTEGER)
+FROM pql_exec('BACKTEST MODEL sage2e FROM ''2024-06-01''');
+----
+1
+
 # the same two-hop statement twice gives the same predictions
 statement ok
 TRAIN MODEL sage2b PREDICT COUNT(events) FOR users AT ts HORIZON 30 DAYS SPLIT TEMPORAL VALIDATE FROM '2024-04-01' TEST FROM '2024-06-01' OPTIONS (epochs = 10, hidden = 16, arch = 'sage', layers = 2);

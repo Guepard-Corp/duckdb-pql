@@ -1540,6 +1540,9 @@ struct SageLearner : Learner {
 		if (have_m) {
 			params = best_p;
 			child = best_c;
+			if (n_layers >= 2) {
+				ComputeChildEmbeddings(db, spec, child, cstat, ce);
+			}
 			rep.val_metric =
 			    std::isfinite(best_m) ? (binary ? best_m : -best_m) : std::numeric_limits<double>::quiet_NaN();
 		}
