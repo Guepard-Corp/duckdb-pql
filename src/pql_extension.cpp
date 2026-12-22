@@ -34,6 +34,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
@@ -130,7 +131,7 @@ static pql::ColType MapType(const LogicalType &type) {
 // by entity, time-sorted child indexes), so the bulk transfer is a typed
 // memcpy out of the chunk rather than a per-value construction.
 static pql::Frame LoadFrame(Connection &con, const std::string &table) {
-	auto probe = con.Query("SELECT * FROM \"" + table + "\" LIMIT 0");
+	auto probe = con.Query("SELECT * FROM " + KeywordHelper::WriteQuoted(table, '"') + " LIMIT 0");
 	if (probe->HasError()) {
 		throw InvalidInputException("pql: cannot read table '%s': %s", table, probe->GetError());
 	}
@@ -146,7 +147,7 @@ static pql::Frame LoadFrame(Connection &con, const std::string &table) {
 		if (!select.empty()) {
 			select += ", ";
 		}
-		const std::string q = "\"" + cname + "\"";
+		const std::string q = KeywordHelper::WriteQuoted(cname, '"');
 		switch (frame.columns[c].type) {
 		case pql::ColType::CATEGORY:
 			select += "CAST(" + q + " AS VARCHAR)";
@@ -166,7 +167,7 @@ static pql::Frame LoadFrame(Connection &con, const std::string &table) {
 			break;
 		}
 	}
-	auto result = con.Query("SELECT " + select + " FROM \"" + table + "\"");
+	auto result = con.Query("SELECT " + select + " FROM " + KeywordHelper::WriteQuoted(table, '"'));
 	if (result->HasError()) {
 		throw InvalidInputException("pql: cannot read table '%s': %s", table, result->GetError());
 	}
@@ -391,7 +392,7 @@ struct TableSchema {
 	// which is why two schemas holding the same one has to be resolved before
 	// anything is read.
 	std::string Qualified() const {
-		return "\"" + schema + "\".\"" + name + "\"";
+		return KeywordHelper::WriteQuoted(schema, '"') + "." + KeywordHelper::WriteQuoted(name, '"');
 	}
 };
 
@@ -474,7 +475,7 @@ static pql::Frame LoadFrameColumns(Connection &con, const TableSchema &schema, c
 		if (!select.empty()) {
 			select += ", ";
 		}
-		const std::string q = "\"" + schema.columns[c] + "\"";
+		const std::string q = KeywordHelper::WriteQuoted(schema.columns[c], '"');
 		switch (schema.types[c]) {
 		case pql::ColType::CATEGORY:
 			select += "CAST(" + q + " AS VARCHAR)";
